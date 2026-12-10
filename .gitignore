@@ -1,0 +1,15 @@
+# Unpacked wheel dependencies & local build outputs
+third_party/
+build/
+out/
+.vs/
+
+# Downloaded benchmark datasets (large Parquet files; SHA-256 pinned in scripts & RUNLOG.md)
+data/*.parquet
+data/*.tmp
+
+# Temporary runtime logs & Python bytecode cache
+*.tmp
+*.log
+__pycache__/
+*.pyc

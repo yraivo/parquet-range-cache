@@ -1,0 +1,9 @@
+consume_api,cpu_threads,mode_name,data_requests,data_bytes,max_observed_inflight,trials,median_ms,samples_ms
+GetRecordBatchReader,1,prebuffer_off,18,25720903,1,3,985.54,"983.70;992.63;985.54"
+GetRecordBatchReader,4,prebuffer_off,18,25720903,4,3,576.01,"586.85;571.10;576.01"
+GetRecordBatchReader,8,prebuffer_off,18,25720903,6,3,541.21,"536.91;554.76;541.21"
+ReadRowGroups_Table,4,prebuffer_off,18,25720903,4,3,546.06,"546.06;545.66;550.19"
+ReadRowGroups_Table,8,prebuffer_off,18,25720903,6,3,524.83,"524.83;525.02;521.34"
+ReadRowGroups_Table,4,arrow_lazy_defaults,12,25721310,1,3,704.93,"699.93;705.59;704.93"
+ReadRowGroups_Table,4,arrow_eager_defaults_aligned,12,25721310,8,3,200.22,"200.22;201.85;197.78"
+ReadRowGroups_Table,4,arrow_network_metrics,3,38792372,3,3,295.55,"299.07;295.55;291.51"

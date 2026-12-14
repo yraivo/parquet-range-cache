@@ -1,0 +1,2 @@
+ecoqos_disabled_ok,ecoqos_win32_err,cpu_sse42,total_trial_rows,summary_trial_rows,backend_start_gets,backend_end_gets,backend_delta_gets,trials_all_sum_gets,trials_summary_sum_gets,backend_start_bytes,backend_end_bytes,backend_delta_bytes,trials_all_sum_bytes,trials_summary_sum_bytes,backend_delta_failed_gets,trials_all_sum_failed_gets,backend_host_overruns,backend_wakeup_lates,backend_max_wakeup_overshoot_ms
+true,0,true,177,90,0,2256,2256,2256,954,0,2464983183,2464983183,2464983183,713261848,0,0,0,0,0.54

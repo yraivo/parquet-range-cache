@@ -37,6 +37,7 @@ endif()
 
 add_library(prc_cache_core STATIC
   src/simulated_file.cpp
+  src/versioned_block_cache.cpp
 )
 target_link_libraries(prc_cache_core PUBLIC arrow_wheel_sdk)
 
@@ -45,3 +46,9 @@ target_link_libraries(prc_footer_probe PRIVATE arrow_wheel_sdk)
 
 add_executable(prc_m1_bench src/m1_bench_main.cpp)
 target_link_libraries(prc_m1_bench PRIVATE prc_cache_core bcrypt)
+
+add_executable(prc_m2_tests src/m2_cache_test.cpp)
+target_link_libraries(prc_m2_tests PRIVATE prc_cache_core)
+
+add_executable(prc_m2_bench src/m2_bench_main.cpp)
+target_link_libraries(prc_m2_bench PRIVATE prc_cache_core bcrypt)

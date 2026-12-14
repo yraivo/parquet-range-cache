@@ -1,0 +1,7 @@
+diag_case,io_threads,coalesce_missing_blocks,max_hole_bytes,max_overread_ratio,trials,median_ms,avg_remote_gets,avg_remote_bytes,avg_coalesced_hole_bytes,peak_backend_inflight,gets_samples,samples_ms
+cold_q2_io_threads_sweep,1,false,0,0.00,3,528.87,12,13300253,0,1,"12;12;12","534.05;527.73;528.87"
+cold_q2_io_threads_sweep,2,false,0,0.00,3,397.77,12,13300253,0,2,"12;12;12","398.29;397.77;397.61"
+cold_q2_io_threads_sweep,8,false,0,0.00,3,175.41,12,13300253,0,4,"12;12;12","175.41;175.14;176.11"
+partial_hit_q1_after_q2_warm,8,false,0,0.00,3,615.14,39,40894464,0,3,"39;39;39","614.70;615.14;615.48"
+partial_hit_q1_after_q2_warm,8,true,2097152,0.50,3,613.37,39,40894464,0,3,"39;39;39","613.37;613.18;614.37"
+partial_hit_q1_after_q2_warm,8,true,4194304,1.00,3,613.84,39,40894464,0,3,"39;39;39","614.85;613.65;613.84"

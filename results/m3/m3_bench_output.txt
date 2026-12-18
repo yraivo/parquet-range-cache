@@ -1,0 +1,15 @@
+[m3_prepare] Generated 46-RG layout sample sha256=6183f33df41a35bbb8ffef2a1e5d2b36cbd08eaf7611af7ac96420a409475814
+[m3_prepare] Verified natural & 46-RG Parquet inputs.
+[m3_mem_probe] case=s3fifo_16mib_repeat_1key scans=64 used_bytes=15358633 expected_crc_entries=33 peak_ws_mib=124.64 peak_private_mib=153.18
+[m3_mem_probe] case=s3fifo_16mib_unique_64keys scans=64 used_bytes=16777216 expected_crc_entries=2112 peak_ws_mib=152.03 peak_private_mib=168.60
+[m3_mem_probe] case=no_cache_unique_64keys scans=64 used_bytes=0 expected_crc_entries=0 peak_ws_mib=86.84 peak_private_mib=117.93
+[m3_bench] ecoqos_throttling_disabled=true win32_err=0 cpu_sse42=true
+[m3_bench] Initialized & cross-verified Q3 truth (3-RG vs 46-RG): matched_rows=6125 agg1=73405860 agg2=7139166 hash=0x40f8801838d0d7bb warm_blocks=18 block_indices=[3;4;5;14;15;20;21;26;27;28;37;38;43;44;48;49;50;51]
+[m3_bench] Stage 1/4: Running Ablation 1 (cross-query reuse vs per-query fresh cache)...
+[m3_bench] Stage 2/4: Running Ablation 2 (12/16/32/48 MiB LRU vs S3-FIFO boundaries)...
+[m3_bench] Stage 3/4: Running Ablation 3 (Arrow CacheOptions x block hole coalescing)...
+[m3_bench] Stage 4/4: Running Local Zero-Latency Check & memcpy/CRC32C CPU microbench...
+[m3_bench] Warmed host file cache before zero-latency suite: natural_bytes=49961641 layout_bytes=54194717
+[m3_bench] microbench crc_sink=0x11f00
+[m3_bench] Reconciled 100% of main_suite backends: per_conn_gets=5556 shared_pipe_gets=225 zero_lat_gets=984
+[m3_bench] Completed cleanly.

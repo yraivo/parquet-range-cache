@@ -52,3 +52,6 @@ target_link_libraries(prc_m2_tests PRIVATE prc_cache_core)
 
 add_executable(prc_m2_bench src/m2_bench_main.cpp)
 target_link_libraries(prc_m2_bench PRIVATE prc_cache_core bcrypt)
+
+add_executable(prc_m3_bench src/m3_bench_main.cpp)
+target_link_libraries(prc_m3_bench PRIVATE prc_cache_core bcrypt psapi)

@@ -416,11 +416,12 @@ QueryRunResult RunParquetQueryOnStore(
   prc::CachedRandomAccessFile* cached_ptr = nullptr;
   prc::DirectVersionedRandomAccessFile* direct_ptr = nullptr;
   if (maybe_cache != nullptr) {
-    auto cf = std::make_shared<prc::CachedRandomAccessFile>(origin, maybe_cache, tracker, io_ctx);
+    auto cf =
+        prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(origin, maybe_cache, tracker, io_ctx);
     cached_ptr = cf.get();
     reader_file = std::move(cf);
   } else {
-    auto df = std::make_shared<prc::DirectVersionedRandomAccessFile>(origin, tracker, io_ctx);
+    auto df = prc::BlockCacheTestAccess::MakeInstrumentedDirectFile(origin, tracker, io_ctx);
     direct_ptr = df.get();
     reader_file = std::move(df);
   }
@@ -442,9 +443,9 @@ QueryRunResult RunParquetQueryOnStore(
 
   const auto t_after_open = SteadyClock::now();
   if (cached_ptr != nullptr) {
-    cached_ptr->EnterDataPhase();
+    prc::BlockCacheTestAccess::EnterDataPhase(*cached_ptr);
   } else {
-    direct_ptr->EnterDataPhase();
+    prc::BlockCacheTestAccess::EnterDataPhase(*direct_ptr);
   }
 
   int64_t logical_bytes = 0;

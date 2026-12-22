@@ -1,4 +1,5 @@
-#include "versioned_block_cache.hpp"
+#define PRC_INTERNAL_CACHE_IMPL 1
+#include "block_cache_internal.hpp"
 
 #if defined(_M_X64) || defined(__x86_64__)
 #include <nmmintrin.h>
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -55,6 +57,50 @@ bool DetectCpuSse42() noexcept {
 #endif
 }
 
+class ImmutableBlockBuffer final : public arrow::Buffer {
+ public:
+  explicit ImmutableBlockBuffer(std::shared_ptr<arrow::Buffer> owned)
+      : arrow::Buffer(owned->data(), owned->size(), owned->memory_manager(),
+                      /*parent=*/nullptr),
+        owned_(std::move(owned)) {}
+
+ private:
+  std::shared_ptr<arrow::Buffer> owned_;
+};
+
+inline detail::ReadObserver* ObserverOf(const detail::ReadContext* ctx) noexcept {
+  return ctx != nullptr ? ctx->observer : nullptr;
+}
+
+arrow::Result<std::shared_ptr<arrow::Buffer>> InvokeOriginReadAt(
+    OriginVersionHandle& origin,
+    int64_t offset,
+    int64_t length,
+    bool allow_short_read,
+    const detail::ReadContext* ctx) {
+  if (ctx != nullptr) {
+    if (auto* inst = dynamic_cast<detail::ContextOriginHandle*>(&origin)) {
+      return inst->ReadAtWithContext(offset, length, allow_short_read, *ctx);
+    }
+  }
+  return origin.ReadAt(offset, length, allow_short_read);
+}
+
+arrow::Result<int64_t> InvokeOriginReadAtInto(
+    OriginVersionHandle& origin,
+    int64_t offset,
+    int64_t length,
+    bool allow_short_read,
+    void* out,
+    const detail::ReadContext* ctx) {
+  if (ctx != nullptr) {
+    if (auto* inst = dynamic_cast<detail::ContextOriginHandle*>(&origin)) {
+      return inst->ReadAtIntoWithContext(offset, length, allow_short_read, out, *ctx);
+    }
+  }
+  return origin.ReadAtInto(offset, length, allow_short_read, out);
+}
+
 void CopyBlockOverlapToCaller(const arrow::Buffer& block_buf,
                               int64_t block_offset,
                               int64_t req_pos,
@@ -72,6 +118,60 @@ void CopyBlockOverlapToCaller(const arrow::Buffer& block_buf,
 
 }  // namespace
 
+namespace detail {
+
+std::shared_ptr<arrow::Buffer> FreezeBlockBuffer(std::shared_ptr<arrow::Buffer> owned) {
+  return std::make_shared<ImmutableBlockBuffer>(std::move(owned));
+}
+
+arrow::Result<int64_t> ValidateOriginReadWindow(int64_t offset,
+                                                int64_t length,
+                                                int64_t fsize,
+                                                bool allow_short_read) {
+  if (offset < 0 || length < 0) {
+    return arrow::Status::Invalid("Negative offset or length in origin ReadAt");
+  }
+  if (fsize < 0) {
+    return arrow::Status::Invalid("OriginVersionHandle reported negative file_size");
+  }
+  const int64_t avail = fsize - std::min(offset, fsize);
+  if (!allow_short_read && length > avail) {
+    return arrow::Status::IOError("Short read past EOF with allow_short_read=false");
+  }
+  return std::min(length, avail);
+}
+
+arrow::Status ValidateOriginReturnedLength(int64_t got, int64_t requested,
+                                           int64_t max_expected, bool allow_short_read) {
+  if (got < 0 || got > max_expected) {
+    return arrow::Status::IOError("Origin read returned an out-of-bounds byte count");
+  }
+  if (!allow_short_read && got != requested) {
+    return arrow::Status::IOError("Short read from origin ReadAt with allow_short_read=false");
+  }
+  if (got != max_expected) {
+    return arrow::Status::IOError("Short read before EOF from origin ReadAt");
+  }
+  return arrow::Status::OK();
+}
+
+arrow::Status ValidateOriginReturnedBuffer(const std::shared_ptr<arrow::Buffer>& buffer,
+                                           int64_t requested,
+                                           int64_t max_expected,
+                                           bool allow_short_read) {
+  if (!buffer) {
+    return arrow::Status::IOError("Origin ReadAt returned null buffer");
+  }
+  ARROW_RETURN_NOT_OK(ValidateOriginReturnedLength(
+      buffer->size(), requested, max_expected, allow_short_read));
+  if (buffer->size() > 0 && (!buffer->is_cpu() || !buffer->data())) {
+    return arrow::Status::IOError("Origin ReadAt returned a buffer without CPU data");
+  }
+  return arrow::Status::OK();
+}
+
+}  // namespace detail
+
 bool HasHardwareSse42() noexcept {
   static const bool kSupported = DetectCpuSse42();
   return kSupported;
@@ -86,21 +186,30 @@ uint32_t ComputeCrc32cSoftware(const uint8_t* data, size_t length) {
   return crc ^ 0xFFFFFFFFU;
 }
 
+#if defined(_M_X64) || defined(__x86_64__)
+#if !defined(_MSC_VER)
+__attribute__((target("sse4.2")))
+#endif
+static uint32_t ComputeCrc32cHardware(const uint8_t* data, size_t length) {
+  uint64_t crc = 0xFFFFFFFFU;
+  size_t i = 0;
+  for (; length - i >= 8; i += 8) {
+    uint64_t word = 0;
+    std::memcpy(&word, data + i, sizeof(word));
+    crc = _mm_crc32_u64(crc, word);
+  }
+  uint32_t crc32 = static_cast<uint32_t>(crc);
+  for (; i < length; ++i) {
+    crc32 = _mm_crc32_u8(crc32, data[i]);
+  }
+  return crc32 ^ 0xFFFFFFFFU;
+}
+#endif
+
 uint32_t ComputeCrc32c(const uint8_t* data, size_t length) {
 #if defined(_M_X64) || defined(__x86_64__)
   if (HasHardwareSse42()) {
-    uint64_t crc = 0xFFFFFFFFU;
-    size_t i = 0;
-    for (; i + 8 <= length; i += 8) {
-      uint64_t word = 0;
-      std::memcpy(&word, data + i, sizeof(word));
-      crc = _mm_crc32_u64(crc, word);
-    }
-    uint32_t crc32 = static_cast<uint32_t>(crc);
-    for (; i < length; ++i) {
-      crc32 = _mm_crc32_u8(crc32, data[i]);
-    }
-    return crc32 ^ 0xFFFFFFFFU;
+    return ComputeCrc32cHardware(data, length);
   }
 #endif
   return ComputeCrc32cSoftware(data, length);
@@ -124,354 +233,29 @@ size_t BlockKeyHash::operator()(const BlockKey& k) const noexcept {
   return static_cast<size_t>(h);
 }
 
-size_t ObjectIdKeyHash::operator()(const ObjectIdKey& k) const noexcept {
-  uint64_t h = SplitMix64(std::hash<std::string>{}(k.ns));
-  h = SplitMix64(h ^ std::hash<std::string>{}(k.object_key));
-  return static_cast<size_t>(h);
+arrow::Result<int64_t> OriginVersionHandle::ReadAtInto(
+    int64_t offset, int64_t length, bool allow_short_read, void* out) {
+  ARROW_ASSIGN_OR_RAISE(
+      const int64_t max_expected,
+      detail::ValidateOriginReadWindow(offset, length, file_size(), allow_short_read));
+  if (max_expected == 0) {
+    return 0;
+  }
+  if (out == nullptr) {
+    return arrow::Status::Invalid("ReadAt requires an output buffer");
+  }
+  ARROW_ASSIGN_OR_RAISE(auto buffer, ReadAt(offset, length, allow_short_read));
+  ARROW_RETURN_NOT_OK(
+      detail::ValidateOriginReturnedBuffer(buffer, length, max_expected, allow_short_read));
+  if (buffer->size() > 0) {
+    std::memcpy(out, buffer->data(), static_cast<size_t>(buffer->size()));
+  }
+  return buffer->size();
 }
 
-size_t ObjectVersionKeyHash::operator()(const ObjectVersionKey& k) const noexcept {
-  uint64_t h = SplitMix64(std::hash<std::string>{}(k.ns));
-  h = SplitMix64(h ^ std::hash<std::string>{}(k.object_key));
-  h = SplitMix64(h ^ std::hash<std::string>{}(k.immutable_version));
-  return static_cast<size_t>(h);
-}
+// ---------------- VersionedBlockCache::Impl ----------------
 
-void QueryStatsTracker::UpdateMaxUs(std::atomic<int64_t>& target_us, double val_ms) {
-  const int64_t us = static_cast<int64_t>(std::llround(std::max(0.0, val_ms) * 1000.0));
-  int64_t prev = target_us.load(std::memory_order_relaxed);
-  while (us > prev &&
-         !target_us.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {
-  }
-}
-
-void QueryStatsTracker::RecordInflightWait(int64_t served_bytes, double wait_ms) {
-  inflight_wait_hits_.fetch_add(1, std::memory_order_relaxed);
-  inflight_wait_bytes_.fetch_add(served_bytes, std::memory_order_relaxed);
-  const int64_t add_us =
-      static_cast<int64_t>(std::llround(std::max(0.0, wait_ms) * 1000.0));
-  inflight_wait_us_.fetch_add(add_us, std::memory_order_relaxed);
-}
-
-void QueryStatsTracker::RecordInflightWaitFailure(double wait_ms) {
-  inflight_wait_failures_.fetch_add(1, std::memory_order_relaxed);
-  const int64_t add_us =
-      static_cast<int64_t>(std::llround(std::max(0.0, wait_ms) * 1000.0));
-  inflight_wait_us_.fetch_add(add_us, std::memory_order_relaxed);
-}
-
-void QueryStatsTracker::RecordRemoteObservation(const RemoteReadObservation& obs) {
-  remote_total_gets_.fetch_add(1, std::memory_order_relaxed);
-  remote_total_bytes_.fetch_add(obs.actual_bytes, std::memory_order_relaxed);
-  if (obs.is_footer_phase) {
-    remote_footer_gets_.fetch_add(1, std::memory_order_relaxed);
-    remote_footer_bytes_.fetch_add(obs.actual_bytes, std::memory_order_relaxed);
-  } else {
-    remote_data_gets_.fetch_add(1, std::memory_order_relaxed);
-    remote_data_bytes_.fetch_add(obs.actual_bytes, std::memory_order_relaxed);
-  }
-  if (obs.slot_wait_ms > 0.0) {
-    remote_slot_waits_.fetch_add(1, std::memory_order_relaxed);
-    UpdateMaxUs(max_remote_slot_wait_us_, obs.slot_wait_ms);
-  }
-  if (obs.host_read_overrun) {
-    host_read_overrun_count_.fetch_add(1, std::memory_order_relaxed);
-    UpdateMaxUs(max_host_read_overrun_us_, obs.host_read_overrun_ms);
-  }
-  if (obs.wakeup_late_increments > 0) {
-    wakeup_late_count_.fetch_add(obs.wakeup_late_increments, std::memory_order_relaxed);
-  }
-  UpdateMaxUs(max_wakeup_overshoot_us_, obs.max_wakeup_overshoot_ms);
-
-  int prev_inf = max_observed_backend_inflight_.load(std::memory_order_relaxed);
-  while (obs.inflight_at_entry > prev_inf &&
-         !max_observed_backend_inflight_.compare_exchange_weak(
-             prev_inf, obs.inflight_at_entry, std::memory_order_relaxed)) {
-  }
-}
-
-QueryStatsSnapshot QueryStatsTracker::Snapshot() const {
-  QueryStatsSnapshot s;
-  s.logical_read_calls = logical_read_calls_.load(std::memory_order_relaxed);
-  s.logical_read_bytes = logical_read_bytes_.load(std::memory_order_relaxed);
-  s.get_size_calls = get_size_calls_.load(std::memory_order_relaxed);
-
-  s.block_lookups = block_lookups_.load(std::memory_order_relaxed);
-  s.cache_resident_hits = cache_resident_hits_.load(std::memory_order_relaxed);
-  s.cache_resident_hit_bytes = cache_resident_hit_bytes_.load(std::memory_order_relaxed);
-  s.inflight_wait_hits = inflight_wait_hits_.load(std::memory_order_relaxed);
-  s.inflight_wait_failures = inflight_wait_failures_.load(std::memory_order_relaxed);
-  s.inflight_wait_bytes = inflight_wait_bytes_.load(std::memory_order_relaxed);
-  s.inflight_wait_ms =
-      static_cast<double>(inflight_wait_us_.load(std::memory_order_relaxed)) / 1000.0;
-  s.cache_misses_claimed = cache_misses_claimed_.load(std::memory_order_relaxed);
-  s.cache_miss_claimed_block_bytes =
-      cache_miss_claimed_block_bytes_.load(std::memory_order_relaxed);
-  s.bypass_blocks = bypass_blocks_.load(std::memory_order_relaxed);
-
-  s.crc_corrupt_detected = crc_corrupt_detected_.load(std::memory_order_relaxed);
-  s.crc_repaired_blocks = crc_repaired_blocks_.load(std::memory_order_relaxed);
-
-  s.coalesced_hole_bytes = coalesced_hole_bytes_.load(std::memory_order_relaxed);
-  s.block_align_extra_bytes = block_align_extra_bytes_.load(std::memory_order_relaxed);
-
-  s.remote_total_gets = remote_total_gets_.load(std::memory_order_relaxed);
-  s.remote_total_bytes = remote_total_bytes_.load(std::memory_order_relaxed);
-  s.remote_failed_gets = remote_failed_gets_.load(std::memory_order_relaxed);
-  s.remote_footer_gets = remote_footer_gets_.load(std::memory_order_relaxed);
-  s.remote_footer_bytes = remote_footer_bytes_.load(std::memory_order_relaxed);
-  s.remote_data_gets = remote_data_gets_.load(std::memory_order_relaxed);
-  s.remote_data_bytes = remote_data_bytes_.load(std::memory_order_relaxed);
-
-  s.remote_slot_waits = remote_slot_waits_.load(std::memory_order_relaxed);
-  s.max_remote_slot_wait_ms =
-      static_cast<double>(max_remote_slot_wait_us_.load(std::memory_order_relaxed)) / 1000.0;
-  s.host_read_overrun_count = host_read_overrun_count_.load(std::memory_order_relaxed);
-  s.max_host_read_overrun_ms =
-      static_cast<double>(max_host_read_overrun_us_.load(std::memory_order_relaxed)) / 1000.0;
-  s.wakeup_late_count = wakeup_late_count_.load(std::memory_order_relaxed);
-  s.max_wakeup_overshoot_ms =
-      static_cast<double>(max_wakeup_overshoot_us_.load(std::memory_order_relaxed)) / 1000.0;
-  s.max_observed_backend_inflight =
-      max_observed_backend_inflight_.load(std::memory_order_relaxed);
-  return s;
-}
-
-MemoryOriginHandle::MemoryOriginHandle(std::string ns,
-                                       std::string object_key,
-                                       std::string immutable_version,
-                                       std::shared_ptr<arrow::Buffer> payload)
-    : ns_(std::move(ns)),
-      object_key_(std::move(object_key)),
-      immutable_version_(std::move(immutable_version)),
-      payload_(std::move(payload)) {
-  if (!payload_) {
-    throw std::invalid_argument("MemoryOriginHandle payload cannot be null");
-  }
-}
-
-void MemoryOriginHandle::SetReadHook(ReadHook hook) {
-  std::lock_guard<std::mutex> lk(hook_mutex_);
-  read_hook_ = std::move(hook);
-}
-
-void MemoryOriginHandle::ClearReadHook() {
-  std::lock_guard<std::mutex> lk(hook_mutex_);
-  read_hook_ = nullptr;
-}
-
-std::vector<std::pair<int64_t, int64_t>> MemoryOriginHandle::SnapshotReadLog() const {
-  std::lock_guard<std::mutex> lk(log_mutex_);
-  return read_log_;
-}
-
-void MemoryOriginHandle::ResetCountersForTesting() {
-  total_reads_.store(0, std::memory_order_release);
-  failed_reads_.store(0, std::memory_order_release);
-  total_bytes_read_.store(0, std::memory_order_release);
-  std::lock_guard<std::mutex> lk(log_mutex_);
-  read_log_.clear();
-}
-
-arrow::Result<std::shared_ptr<arrow::Buffer>> MemoryOriginHandle::ReadAt(
-    int64_t offset,
-    int64_t length,
-    bool allow_short_read,
-    bool is_footer_phase,
-    QueryStatsTracker* query_stats) {
-  if (offset < 0 || length < 0) {
-    return arrow::Status::Invalid("Negative offset or length in MemoryOriginHandle::ReadAt");
-  }
-  if (length == 0) {
-    return arrow::AllocateBuffer(0);
-  }
-  if (missing_generation_.load(std::memory_order_acquire)) {
-    failed_reads_.fetch_add(1, std::memory_order_acq_rel);
-    if (query_stats != nullptr) {
-      query_stats->RecordRemoteFailedGet();
-    }
-    return arrow::Status::KeyError("Object generation not found: ", immutable_version_);
-  }
-
-  total_reads_.fetch_add(1, std::memory_order_acq_rel);
-  {
-    std::lock_guard<std::mutex> lk(log_mutex_);
-    read_log_.emplace_back(offset, length);
-  }
-
-  ReadHook hook_copy;
-  {
-    std::lock_guard<std::mutex> lk(hook_mutex_);
-    hook_copy = read_hook_;
-  }
-  if (hook_copy) {
-    auto hook_res = hook_copy(offset, length);
-    if (!hook_res.ok()) {
-      failed_reads_.fetch_add(1, std::memory_order_acq_rel);
-      if (query_stats != nullptr) {
-        query_stats->RecordRemoteFailedGet();
-      }
-      return hook_res.status();
-    }
-    auto hooked_buf = std::move(hook_res).ValueOrDie();
-    if (!allow_short_read && hooked_buf->size() < length) {
-      failed_reads_.fetch_add(1, std::memory_order_acq_rel);
-      if (query_stats != nullptr) {
-        query_stats->RecordRemoteFailedGet();
-      }
-      return arrow::Status::IOError("Short read from MemoryOriginHandle hook");
-    }
-    total_bytes_read_.fetch_add(hooked_buf->size(), std::memory_order_acq_rel);
-    if (query_stats != nullptr) {
-      RemoteReadObservation obs;
-      obs.is_footer_phase = is_footer_phase;
-      obs.requested_bytes = length;
-      obs.actual_bytes = hooked_buf->size();
-      obs.inflight_at_entry = 1;
-      query_stats->RecordRemoteObservation(obs);
-    }
-    return hooked_buf;
-  }
-
-  const int64_t fsize = payload_->size();
-  const int64_t avail = std::max<int64_t>(0, fsize - offset);
-  if (!allow_short_read && length > avail) {
-    failed_reads_.fetch_add(1, std::memory_order_acq_rel);
-    if (query_stats != nullptr) {
-      query_stats->RecordRemoteFailedGet();
-    }
-    return arrow::Status::IOError("Short read on MemoryOriginHandle with allow_short_read=false");
-  }
-  const int64_t actual = std::min(length, avail);
-  ARROW_ASSIGN_OR_RAISE(auto out, arrow::AllocateBuffer(actual));
-  if (actual > 0) {
-    std::memcpy(out->mutable_data(), payload_->data() + offset, static_cast<size_t>(actual));
-  }
-  total_bytes_read_.fetch_add(actual, std::memory_order_acq_rel);
-
-  if (query_stats != nullptr) {
-    RemoteReadObservation obs;
-    obs.is_footer_phase = is_footer_phase;
-    obs.requested_bytes = length;
-    obs.actual_bytes = actual;
-    obs.inflight_at_entry = 1;
-    query_stats->RecordRemoteObservation(obs);
-  }
-  return out;
-}
-
-SimulatedFileOriginHandle::SimulatedFileOriginHandle(
-    std::string ns,
-    std::string object_key,
-    std::string immutable_version,
-    std::shared_ptr<arrow::io::ReadableFile> base_file,
-    int64_t file_size,
-    std::shared_ptr<SimulatedNetworkBackend> backend)
-    : ns_(std::move(ns)),
-      object_key_(std::move(object_key)),
-      immutable_version_(std::move(immutable_version)),
-      base_file_(std::move(base_file)),
-      file_size_(file_size),
-      backend_(std::move(backend)) {}
-
-arrow::Result<std::shared_ptr<SimulatedFileOriginHandle>> SimulatedFileOriginHandle::Open(
-    std::string ns,
-    std::string object_key,
-    std::string immutable_version,
-    const std::string& local_path,
-    std::shared_ptr<SimulatedNetworkBackend> backend,
-    arrow::MemoryPool* pool) {
-  if (!backend) {
-    return arrow::Status::Invalid("SimulatedFileOriginHandle requires non-null backend");
-  }
-  ARROW_ASSIGN_OR_RAISE(auto base, arrow::io::ReadableFile::Open(local_path, pool));
-  ARROW_ASSIGN_OR_RAISE(int64_t fsize, base->GetSize());
-  return std::shared_ptr<SimulatedFileOriginHandle>(new SimulatedFileOriginHandle(
-      std::move(ns),
-      std::move(object_key),
-      std::move(immutable_version),
-      std::move(base),
-      fsize,
-      std::move(backend)));
-}
-
-arrow::Result<std::shared_ptr<arrow::Buffer>> SimulatedFileOriginHandle::ReadAt(
-    int64_t offset,
-    int64_t length,
-    bool allow_short_read,
-    bool is_footer_phase,
-    QueryStatsTracker* query_stats) {
-  if (offset < 0 || length < 0) {
-    return arrow::Status::Invalid("Negative offset or length in SimulatedFileOriginHandle::ReadAt");
-  }
-  if (length == 0) {
-    return arrow::AllocateBuffer(0);
-  }
-  RemoteReadObservation obs;
-  auto res = backend_->ExecuteReadAt(
-      base_file_, offset, length, allow_short_read, is_footer_phase, &obs);
-  if (!res.ok()) {
-    if (query_stats != nullptr) {
-      query_stats->RecordRemoteFailedGet();
-    }
-    return res.status();
-  }
-  if (query_stats != nullptr) {
-    query_stats->RecordRemoteObservation(obs);
-  }
-  return res;
-}
-
-arrow::Status VersionedObjectStore::PublishVersion(
-    std::shared_ptr<OriginVersionHandle> handle) {
-  if (!handle) {
-    return arrow::Status::Invalid("PublishVersion requires non-null handle");
-  }
-  ObjectVersionKey vkey{handle->ns(), handle->object_key(), handle->immutable_version()};
-  ObjectIdKey okey{handle->ns(), handle->object_key()};
-
-  std::lock_guard<std::mutex> lk(mutex_);
-  auto vit = by_version_.find(vkey);
-  if (vit != by_version_.end() && vit->second.get() != handle.get()) {
-    return arrow::Status::AlreadyExists(
-        "Immutable object version already bound to another handle: ",
-        handle->ns(),
-        "/",
-        handle->object_key(),
-        "@",
-        handle->immutable_version());
-  }
-  if (vit == by_version_.end()) {
-    by_version_.emplace(std::move(vkey), handle);
-  }
-  active_by_name_[std::move(okey)] = std::move(handle);
-  return arrow::Status::OK();
-}
-
-arrow::Result<std::shared_ptr<OriginVersionHandle>> VersionedObjectStore::OpenCurrent(
-    const std::string& ns, const std::string& object_key) const {
-  std::lock_guard<std::mutex> lk(mutex_);
-  const auto it = active_by_name_.find(ObjectIdKey{ns, object_key});
-  if (it == active_by_name_.end()) {
-    return arrow::Status::KeyError("Object not found: ", ns, "/", object_key);
-  }
-  return it->second;
-}
-
-arrow::Result<std::shared_ptr<OriginVersionHandle>> VersionedObjectStore::OpenVersion(
-    const std::string& ns,
-    const std::string& object_key,
-    const std::string& immutable_version) const {
-  std::lock_guard<std::mutex> lk(mutex_);
-  const auto it = by_version_.find(ObjectVersionKey{ns, object_key, immutable_version});
-  if (it == by_version_.end()) {
-    return arrow::Status::KeyError(
-        "Object version not found: ", ns, "/", object_key, "@", immutable_version);
-  }
-  return it->second;
-}
-
-VersionedBlockCache::VersionedBlockCache(BlockCacheConfig config) : config_(config) {
+VersionedBlockCache::Impl::Impl(BlockCacheConfig config) : config_(config) {
   if (config_.block_size <= 0) {
     throw std::invalid_argument("BlockCacheConfig::block_size must be > 0");
   }
@@ -482,6 +266,21 @@ VersionedBlockCache::VersionedBlockCache(BlockCacheConfig config) : config_(conf
       std::max(config_.block_size, config_.max_coalesce_range_bytes);
   config_.max_coalesce_hole_bytes = std::max<int64_t>(0, config_.max_coalesce_hole_bytes);
   config_.max_coalesce_overread_ratio = std::max(0.0, config_.max_coalesce_overread_ratio);
+
+  if (!(config_.min_zero_copy_slice_ratio >= 0.0 &&
+        config_.min_zero_copy_slice_ratio <= 1.0)) {
+    throw std::invalid_argument("min_zero_copy_slice_ratio must be in [0, 1]");
+  }
+  if (config_.max_bytes > 0) {
+    const auto max_blocks = 1 + static_cast<uint64_t>(
+        (config_.max_bytes - 1) / config_.block_size);
+    const auto max_size = std::numeric_limits<size_t>::max();
+    const size_t derived = max_blocks > max_size / 8
+                               ? max_size
+                               : std::max<size_t>(512, 8 * static_cast<size_t>(max_blocks));
+    max_expected_crc_entries_ =
+        config_.max_expected_crc_entries == 0 ? derived : config_.max_expected_crc_entries;
+  }
 
   if (config_.max_bytes <= 0) {
     small_target_bytes_ = 0;
@@ -503,41 +302,65 @@ VersionedBlockCache::VersionedBlockCache(BlockCacheConfig config) : config_(conf
   }
 }
 
-void VersionedBlockCache::SetBeforePublishHookForTesting(
-    std::function<void(size_t claim_idx)> hook) {
-  std::lock_guard<std::mutex> lk(test_hook_mutex_);
-  before_publish_hook_ = std::move(hook);
-}
-
-void VersionedBlockCache::SetAfterSpanPinHookForTesting(std::function<void()> hook) {
-  std::lock_guard<std::mutex> lk(test_hook_mutex_);
-  after_span_pin_hook_ = std::move(hook);
-}
-
-void VersionedBlockCache::RecordExpectedCrcLocked(const BlockKey& key,
-                                                  uint32_t expected_crc) {
-  // Never overwrite an already-recorded immutable expected CRC; throws on OOM before eviction.
-  expected_crc_map_.try_emplace(key, expected_crc);
-}
-
-bool VersionedBlockCache::LookupExpectedCrcLocked(const BlockKey& key,
-                                                  uint32_t* out_crc) const {
+std::optional<uint32_t> VersionedBlockCache::Impl::LookupExpectedCrcLocked(const BlockKey& key) {
   auto it = expected_crc_map_.find(key);
   if (it == expected_crc_map_.end()) {
+    return std::nullopt;
+  }
+  expected_crc_order_.splice(expected_crc_order_.end(), expected_crc_order_, it->second.order);
+  return it->second.value;
+}
+
+bool VersionedBlockCache::Impl::AdmitExpectedCrcLocked(ExpectedCrcMap::node_type node,
+                                                       std::list<BlockKey>& staged_order,
+                                                       bool prioritize_repair) {
+  if (max_expected_crc_entries_ == 0 || !node) {
     return false;
   }
-  *out_crc = it->second;
+  if (expected_crc_map_.size() == max_expected_crc_entries_) {
+    auto is_nonresident = [this](const BlockKey& key) {
+      auto it = map_.find(key);
+      return it == map_.end() || !it->second.entry || it->second.repair_crc.has_value();
+    };
+    auto is_awaiting_repair = [this](const BlockKey& key) {
+      auto it = expected_crc_map_.find(key);
+      return it != expected_crc_map_.end() && it->second.awaiting_clean_repair;
+    };
+
+    auto victim = std::find_if(
+        expected_crc_order_.begin(), expected_crc_order_.end(),
+        [&](const BlockKey& k) { return is_nonresident(k) && !is_awaiting_repair(k); });
+
+    if (victim == expected_crc_order_.end()) {
+      if (!prioritize_repair && is_nonresident(node.key())) {
+        return false;
+      }
+      victim = std::find_if(
+          expected_crc_order_.begin(), expected_crc_order_.end(),
+          [&](const BlockKey& k) { return !is_awaiting_repair(k); });
+    }
+
+    if (victim == expected_crc_order_.end()) {
+      return false;
+    }
+
+    expected_crc_map_.erase(*victim);
+    expected_crc_order_.erase(victim);
+    ++expected_crc_evictions_;
+  }
+  expected_crc_map_.insert(std::move(node));
+  expected_crc_order_.splice(expected_crc_order_.end(), staged_order);
   return true;
 }
 
-void VersionedBlockCache::EraseGhostSlotLocked(MapType::iterator it) noexcept {
+void VersionedBlockCache::Impl::EraseGhostSlotLocked(MapType::iterator it) noexcept {
   if (it != map_.end() && it->second.in_ghost) {
     ghost_fifo_.erase(it->second.ghost_it);
     map_.erase(it);
   }
 }
 
-void VersionedBlockCache::DemoteSmallToGhostLocked(
+void VersionedBlockCache::Impl::DemoteSmallToGhostLocked(
     std::list<BlockKey>::iterator head_it,
     MapType::iterator map_it) noexcept {
   if (max_ghost_entries_ == 0) {
@@ -572,7 +395,7 @@ void VersionedBlockCache::DemoteSmallToGhostLocked(
   ++evictions_;
 }
 
-void VersionedBlockCache::RemoveEntryLocked(
+void VersionedBlockCache::Impl::RemoveEntryLocked(
     std::shared_ptr<CacheEntry> entry) noexcept {
   if (!entry) {
     return;
@@ -600,7 +423,7 @@ void VersionedBlockCache::RemoveEntryLocked(
   }
 }
 
-bool VersionedBlockCache::EvictMOneLocked() noexcept {
+bool VersionedBlockCache::Impl::EvictMOneLocked() noexcept {
   const size_t max_steps = main_fifo_.size() * 4 + 1;
   for (size_t step = 0; step < max_steps && !main_fifo_.empty(); ++step) {
     auto head_it = main_fifo_.begin();
@@ -610,7 +433,7 @@ bool VersionedBlockCache::EvictMOneLocked() noexcept {
       continue;
     }
     auto entry = map_it->second.entry;
-    if (entry->pin_count > 0) {
+    if (entry->pin_count > 0 || map_it->second.repair_crc) {
       main_fifo_.splice(main_fifo_.end(), main_fifo_, head_it);
       continue;
     }
@@ -626,7 +449,7 @@ bool VersionedBlockCache::EvictMOneLocked() noexcept {
   return false;
 }
 
-bool VersionedBlockCache::EvictSOneLocked() noexcept {
+bool VersionedBlockCache::Impl::EvictSOneLocked() noexcept {
   const size_t n = small_fifo_.size();
   for (size_t step = 0; step < n && !small_fifo_.empty(); ++step) {
     auto head_it = small_fifo_.begin();
@@ -636,7 +459,7 @@ bool VersionedBlockCache::EvictSOneLocked() noexcept {
       continue;
     }
     auto& entry = map_it->second.entry;
-    if (entry->pin_count > 0) {
+    if (entry->pin_count > 0 || map_it->second.repair_crc) {
       small_fifo_.splice(small_fifo_.end(), small_fifo_, head_it);
       continue;
     }
@@ -662,15 +485,15 @@ bool VersionedBlockCache::EvictSOneLocked() noexcept {
   return false;
 }
 
-void VersionedBlockCache::EvictUntilFitLocked(int64_t need_bytes,
-                                              int64_t incoming_small_bytes) noexcept {
+void VersionedBlockCache::Impl::EvictUntilFitLocked(int64_t need_bytes,
+                                                    int64_t incoming_small_bytes) noexcept {
   while (used_bytes_ + need_bytes > config_.max_bytes && resident_blocks_ > 0) {
     if (config_.policy == EvictionPolicy::kLru) {
       bool removed = false;
       for (auto rit = lru_list_.rbegin(); rit != lru_list_.rend(); ++rit) {
         auto it = map_.find(*rit);
         if (it != map_.end() && !it->second.in_ghost && it->second.entry &&
-            it->second.entry->pin_count == 0) {
+            it->second.entry->pin_count == 0 && !it->second.repair_crc) {
           RemoveEntryLocked(it->second.entry);
           ++evictions_;
           removed = true;
@@ -696,15 +519,16 @@ void VersionedBlockCache::EvictUntilFitLocked(int64_t need_bytes,
   }
 }
 
-void VersionedBlockCache::InsertBlockLocked(const BlockKey& key,
-                                            std::shared_ptr<arrow::Buffer> block_buf,
-                                            uint32_t crc,
-                                            QueryStatsTracker* query_stats) {
+void VersionedBlockCache::Impl::InsertBlockLocked(const BlockKey& key,
+                                                  std::shared_ptr<arrow::Buffer> block_buf,
+                                                  uint32_t crc,
+                                                  const detail::ReadContext* read_context) {
+  detail::ReadObserver* const observer = ObserverOf(read_context);
   const int64_t sz = block_buf->size();
   if (config_.max_bytes <= 0 || sz > config_.max_bytes) {
     ++bypass_count_;
-    if (query_stats != nullptr) {
-      query_stats->RecordBypassBlock();
+    if (observer != nullptr) {
+      observer->RecordBypassBlock();
     }
     return;
   }
@@ -715,7 +539,7 @@ void VersionedBlockCache::InsertBlockLocked(const BlockKey& key,
   std::list<BlockKey> staged_node;
   staged_node.push_back(key);
   MapType staged_map;
-  staged_map.emplace(key, CacheSlot{entry, {}, false});
+  staged_map.emplace(key, CacheSlot{entry, {}, false, std::nullopt});
   auto map_nh = staged_map.extract(staged_map.begin());
   map_.reserve(map_.size() + 1);
 
@@ -726,7 +550,8 @@ void VersionedBlockCache::InsertBlockLocked(const BlockKey& key,
     if (existing->second.in_ghost) {
       hit_ghost = true;
       EraseGhostSlotLocked(existing);
-    } else if (existing->second.entry && existing->second.entry->pin_count > 0) {
+    } else if (existing->second.entry && existing->second.entry->pin_count > 0 &&
+               !existing->second.repair_crc) {
       return;
     } else if (existing->second.entry) {
       RemoveEntryLocked(existing->second.entry);
@@ -743,8 +568,8 @@ void VersionedBlockCache::InsertBlockLocked(const BlockKey& key,
   EvictUntilFitLocked(sz, incoming_small_bytes);
   if (used_bytes_ + sz > config_.max_bytes) {
     ++bypass_count_;
-    if (query_stats != nullptr) {
-      query_stats->RecordBypassBlock();
+    if (observer != nullptr) {
+      observer->RecordBypassBlock();
     }
     return;
   }
@@ -780,7 +605,7 @@ void VersionedBlockCache::InsertBlockLocked(const BlockKey& key,
   }
 }
 
-void VersionedBlockCache::ReleaseEntriesPinLocked(
+void VersionedBlockCache::Impl::ReleaseEntriesPinLocked(
     std::vector<std::shared_ptr<CacheEntry>>* entries) noexcept {
   for (auto& e : *entries) {
     if (e && e->pin_count > 0) {
@@ -791,23 +616,58 @@ void VersionedBlockCache::ReleaseEntriesPinLocked(
   entries->clear();
 }
 
-arrow::Status VersionedBlockCache::CompleteInflightAndInsert(
+arrow::Status VersionedBlockCache::Impl::CompleteInflightAndInsert(
     const std::shared_ptr<InflightEntry>& inf,
     std::shared_ptr<arrow::Buffer> block_buf,
     uint32_t crc,
-    QueryStatsTracker* query_stats) {
+    const detail::ReadContext* read_context) {
+  const bool can_record_crc =
+      (max_expected_crc_entries_ > 0 && block_buf->size() <= config_.max_bytes);
+  std::list<BlockKey> staged_order;
+  ExpectedCrcMap::node_type crc_node;
+  if (can_record_crc) {
+    staged_order.push_back(inf->key);
+    ExpectedCrcMap staged_map;
+    staged_map.emplace(inf->key, ExpectedCrc{crc, staged_order.begin(), false});
+    crc_node = staged_map.extract(staged_map.begin());
+  }
+
   bool crc_mismatch = false;
   {
     std::lock_guard<std::mutex> lk(mutex_);
-    // Record immutable CRC32C on first clean cacheable fetch; reject any later fetch that disagrees!
-    if (config_.max_bytes > 0 && block_buf->size() <= config_.max_bytes) {
-      RecordExpectedCrcLocked(inf->key, crc);
+    auto remembered_it = expected_crc_map_.find(inf->key);
+    const bool has_history = remembered_it != expected_crc_map_.end();
+    std::optional<uint32_t> remembered;
+    if (has_history) {
+      expected_crc_order_.splice(
+          expected_crc_order_.end(), expected_crc_order_, remembered_it->second.order);
+      remembered = remembered_it->second.value;
     }
-    uint32_t expected_crc = 0;
-    if (LookupExpectedCrcLocked(inf->key, &expected_crc) && crc != expected_crc) {
+    const auto expected = inf->expected_crc ? inf->expected_crc : remembered;
+    if (expected && crc != *expected) {
       crc_mismatch = true;
+      if (can_record_crc) {
+        if (has_history) {
+          remembered_it->second.value = *expected;
+          remembered_it->second.awaiting_clean_repair = true;
+        } else if (crc_node) {
+          expected_crc_map_.reserve(expected_crc_map_.size() + 1);
+          crc_node.mapped().value = *expected;
+          crc_node.mapped().awaiting_clean_repair = true;
+          AdmitExpectedCrcLocked(std::move(crc_node), staged_order, /*prioritize_repair=*/true);
+        }
+      }
     } else {
-      InsertBlockLocked(inf->key, block_buf, crc, query_stats);
+      if (!has_history && crc_node) {
+        expected_crc_map_.reserve(expected_crc_map_.size() + 1);
+      }
+      InsertBlockLocked(inf->key, block_buf, crc, read_context);
+      if (has_history) {
+        remembered_it->second.value = crc;
+        remembered_it->second.awaiting_clean_repair = false;
+      } else if (crc_node) {
+        AdmitExpectedCrcLocked(std::move(crc_node), staged_order, /*prioritize_repair=*/false);
+      }
     }
     auto it = inflight_map_.find(inf->key);
     if (it != inflight_map_.end() && it->second.get() == inf.get()) {
@@ -836,7 +696,7 @@ arrow::Status VersionedBlockCache::CompleteInflightAndInsert(
   return arrow::Status::OK();
 }
 
-void VersionedBlockCache::AbortSingleInflightNoAlloc(InflightEntry* inf) noexcept {
+void VersionedBlockCache::Impl::AbortSingleInflightNoAlloc(InflightEntry* inf) noexcept {
   if (inf == nullptr) {
     return;
   }
@@ -858,9 +718,9 @@ void VersionedBlockCache::AbortSingleInflightNoAlloc(InflightEntry* inf) noexcep
   inf->cv.notify_all();
 }
 
-void VersionedBlockCache::AbortClaimRangeNoAlloc(const ClaimSlot* slots,
-                                                 size_t begin,
-                                                 size_t end) noexcept {
+void VersionedBlockCache::Impl::AbortClaimRangeNoAlloc(const ClaimSlot* slots,
+                                                       size_t begin,
+                                                       size_t end) noexcept {
   if (slots == nullptr || begin >= end) {
     return;
   }
@@ -890,8 +750,8 @@ void VersionedBlockCache::AbortClaimRangeNoAlloc(const ClaimSlot* slots,
   }
 }
 
-void VersionedBlockCache::FailSingleInflightWithStatus(InflightEntry* inf,
-                                                       const arrow::Status& err) {
+void VersionedBlockCache::Impl::FailSingleInflightWithStatus(InflightEntry* inf,
+                                                             const arrow::Status& err) {
   if (inf == nullptr) {
     return;
   }
@@ -913,10 +773,10 @@ void VersionedBlockCache::FailSingleInflightWithStatus(InflightEntry* inf,
   inf->cv.notify_all();
 }
 
-void VersionedBlockCache::FailClaimRangeWithStatus(const ClaimSlot* slots,
-                                                   size_t begin,
-                                                   size_t end,
-                                                   const arrow::Status& err) {
+void VersionedBlockCache::Impl::FailClaimRangeWithStatus(const ClaimSlot* slots,
+                                                         size_t begin,
+                                                         size_t end,
+                                                         const arrow::Status& err) {
   if (slots == nullptr || begin >= end) {
     return;
   }
@@ -946,15 +806,66 @@ void VersionedBlockCache::FailClaimRangeWithStatus(const ClaimSlot* slots,
   }
 }
 
-arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::RepairCorruptedBlock(
+arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::Impl::RepairCorruptedBlock(
     const std::shared_ptr<CacheEntry>& bad_entry,
     int64_t served_len,
     const std::shared_ptr<OriginVersionHandle>& origin,
-    bool is_footer_phase,
-    QueryStatsTracker* query_stats) {
+    const detail::ReadContext* read_context) {
+  detail::ReadObserver* const observer = ObserverOf(read_context);
   const BlockKey& key = bad_entry->key;
   const int64_t expected_size = bad_entry->size_bytes;
-  uint32_t expected_crc = bad_entry->crc32c;
+  const uint32_t expected_crc = bad_entry->crc32c;
+  const bool can_record_crc =
+      (max_expected_crc_entries_ > 0 && expected_size <= config_.max_bytes);
+
+  // Stage both nodes before changing the resident slot or publishing the repair.
+  using InflightMap = std::unordered_map<BlockKey, std::shared_ptr<InflightEntry>, BlockKeyHash>;
+  auto staged_inf = std::make_shared<InflightEntry>();
+  staged_inf->key = key;
+  staged_inf->expected_size = expected_size;
+  staged_inf->expected_crc = expected_crc;
+  InflightMap staged_inf_map;
+  staged_inf_map.emplace(key, staged_inf);
+  auto inf_node = staged_inf_map.extract(staged_inf_map.begin());
+
+  std::list<BlockKey> staged_crc_order;
+  ExpectedCrcMap::node_type crc_node;
+  if (can_record_crc) {
+    staged_crc_order.push_back(key);
+    ExpectedCrcMap staged_crc_map;
+    staged_crc_map.emplace(
+        key, ExpectedCrc{expected_crc, staged_crc_order.begin(), /*awaiting_clean_repair=*/true});
+    crc_node = staged_crc_map.extract(staged_crc_map.begin());
+  }
+
+  auto pin_expected_crc_locked = [&]() noexcept {
+    if (!can_record_crc) {
+      return false;
+    }
+    if (auto remembered = expected_crc_map_.find(key); remembered != expected_crc_map_.end()) {
+      remembered->second.value = expected_crc;
+      remembered->second.awaiting_clean_repair = true;
+      expected_crc_order_.splice(expected_crc_order_.end(), expected_crc_order_,
+                                 remembered->second.order);
+      return true;
+    }
+    return AdmitExpectedCrcLocked(
+        std::move(crc_node), staged_crc_order, /*prioritize_repair=*/true);
+  };
+
+  auto reject_resident_locked = [&](MapType::iterator it, bool saved_in_history) noexcept {
+    if (!it->second.repair_crc) {
+      ++crc_corrupt_evictions_;
+      if (observer != nullptr) {
+        observer->RecordCrcCorruptDetected();
+      }
+    }
+    if (saved_in_history) {
+      RemoveEntryLocked(it->second.entry);
+    } else {
+      it->second.repair_crc = expected_crc;
+    }
+  };
 
   std::shared_ptr<CacheEntry> replacement_hit;
   std::shared_ptr<InflightEntry> repair_inf;
@@ -962,46 +873,37 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::RepairCorrupt
 
   {
     std::lock_guard<std::mutex> lk(mutex_);
-    // Persist original immutable CRC32C so all concurrent & retry paths verify against it.
-    RecordExpectedCrcLocked(key, expected_crc);
-    (void)LookupExpectedCrcLocked(key, &expected_crc);
-
-    auto it = map_.find(key);
-    if (it != map_.end() && !it->second.in_ghost &&
-        it->second.entry.get() == bad_entry.get()) {
-      RemoveEntryLocked(it->second.entry);
-      ++crc_corrupt_evictions_;
-      if (query_stats != nullptr) {
-        query_stats->RecordCrcCorruptDetected();
-      }
-    } else if (it != map_.end() && !it->second.in_ghost && it->second.entry) {
-      if (it->second.entry->crc32c != expected_crc ||
-          it->second.entry->size_bytes != expected_size) {
-        // Immediately evict mismatched replacement under mutex_ so no reader can ever hit it.
-        RemoveEntryLocked(it->second.entry);
-        ++crc_corrupt_evictions_;
-      } else {
-        replacement_hit = it->second.entry;
-        if (config_.policy == EvictionPolicy::kLru) {
-          lru_list_.splice(lru_list_.begin(), lru_list_, replacement_hit->queue_it);
-        } else {
-          replacement_hit->freq = std::min(replacement_hit->freq + 1, 3);
-        }
-      }
+    inflight_map_.reserve(inflight_map_.size() + 1);
+    if (can_record_crc) {
+      expected_crc_map_.reserve(expected_crc_map_.size() + 1);
     }
 
-    if (!replacement_hit) {
+    auto it = map_.find(key);
+    const bool has_resident = it != map_.end() && it->second.entry;
+    if (has_resident && !it->second.repair_crc &&
+        it->second.entry.get() != bad_entry.get() &&
+        it->second.entry->crc32c == expected_crc &&
+        it->second.entry->size_bytes == expected_size) {
+      replacement_hit = it->second.entry;
+      if (config_.policy == EvictionPolicy::kLru) {
+        lru_list_.splice(lru_list_.begin(), lru_list_, replacement_hit->queue_it);
+      } else {
+        replacement_hit->freq = std::min(replacement_hit->freq + 1, 3);
+      }
+    } else {
+      const bool saved_in_history = pin_expected_crc_locked();
+      if (has_resident) {
+        reject_resident_locked(it, saved_in_history);
+      }
       auto inf_it = inflight_map_.find(key);
       if (inf_it != inflight_map_.end()) {
         repair_inf = inf_it->second;
       } else {
-        auto staged_inf = std::make_shared<InflightEntry>();
-        staged_inf->key = key;
-        staged_inf->expected_size = expected_size;
-        inflight_map_[key] = staged_inf;
+        inflight_map_.insert(std::move(inf_node));
         repair_inf = std::move(staged_inf);
         is_repair_owner = true;
       }
+      repair_inf->expected_crc = expected_crc;
     }
   }
 
@@ -1010,18 +912,23 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::RepairCorrupt
                                        static_cast<size_t>(replacement_hit->size_bytes));
     if (crc == replacement_hit->crc32c && crc == expected_crc &&
         replacement_hit->size_bytes == expected_size) {
-      if (query_stats != nullptr) {
-        query_stats->RecordResidentHit(served_len);
+      if (observer != nullptr) {
+        observer->RecordResidentHit(served_len);
       }
       return replacement_hit->data;
     }
     {
       std::lock_guard<std::mutex> lk(mutex_);
+      if (can_record_crc) {
+        expected_crc_map_.reserve(expected_crc_map_.size() + 1);
+      }
+      const bool saved_in_history = pin_expected_crc_locked();
       auto it = map_.find(key);
-      if (it != map_.end() && !it->second.in_ghost &&
-          it->second.entry.get() == replacement_hit.get()) {
-        RemoveEntryLocked(it->second.entry);
-        ++crc_corrupt_evictions_;
+      if (it != map_.end() && it->second.entry.get() == replacement_hit.get()) {
+        reject_resident_locked(it, saved_in_history);
+      }
+      if (auto inf = inflight_map_.find(key); inf != inflight_map_.end()) {
+        inf->second->expected_crc = expected_crc;
       }
     }
     return arrow::Status::IOError(
@@ -1031,6 +938,7 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::RepairCorrupt
   if (!is_repair_owner) {
     const auto t0 = SteadyClock::now();
     std::unique_lock<std::mutex> ilk(repair_inf->mtx);
+#if defined(PRC_ENABLE_TEST_HOOKS)
     struct WaiterCountGuard {
       std::atomic<size_t>* counter;
       ~WaiterCountGuard() { counter->fetch_sub(1, std::memory_order_acq_rel); }
@@ -1040,6 +948,9 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::RepairCorrupt
       WaiterCountGuard wguard{&active_inflight_waiters_};
       repair_inf->cv.wait(ilk, [&]() { return repair_inf->done; });
     }
+#else
+    repair_inf->cv.wait(ilk, [&]() { return repair_inf->done; });
+#endif
     bool waiter_aborted = repair_inf->aborted;
     arrow::Status st = repair_inf->status;
     std::shared_ptr<arrow::Buffer> repaired = repair_inf->buffer;
@@ -1047,33 +958,33 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::RepairCorrupt
     const double wait_ms =
         std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
     if (waiter_aborted) {
-      if (query_stats != nullptr) {
-        query_stats->RecordInflightWaitFailure(wait_ms);
+      if (observer != nullptr) {
+        observer->RecordInflightWaitFailure(wait_ms);
       }
       return arrow::Status::IOError("Aborted inflight block repair");
     }
     if (!st.ok()) {
-      if (query_stats != nullptr) {
-        query_stats->RecordInflightWaitFailure(wait_ms);
+      if (observer != nullptr) {
+        observer->RecordInflightWaitFailure(wait_ms);
       }
       return st;
     }
     if (!repaired || repaired->size() != expected_size ||
         ComputeCrc32c(repaired->data(), static_cast<size_t>(repaired->size())) != expected_crc) {
-      if (query_stats != nullptr) {
-        query_stats->RecordInflightWaitFailure(wait_ms);
+      if (observer != nullptr) {
+        observer->RecordInflightWaitFailure(wait_ms);
       }
       return arrow::Status::IOError("Waited block failed expected immutable CRC32C");
     }
-    if (query_stats != nullptr) {
-      query_stats->RecordInflightWait(served_len, wait_ms);
+    if (observer != nullptr) {
+      observer->RecordInflightWait(served_len, wait_ms);
     }
     return repaired;
   }
 
   bool published = false;
   struct RepairGuard {
-    VersionedBlockCache* self;
+    VersionedBlockCache::Impl* self;
     InflightEntry* inf;
     bool* published_flag;
     ~RepairGuard() noexcept {
@@ -1083,19 +994,20 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::RepairCorrupt
     }
   } guard{this, repair_inf.get(), &published};
 
-  auto fetch_res = origin->ReadAt(
-      key.block_offset, expected_size, /*allow_short_read=*/false, is_footer_phase, query_stats);
+  auto fetch_res = InvokeOriginReadAt(
+      *origin, key.block_offset, expected_size, /*allow_short_read=*/false, read_context);
   if (!fetch_res.ok()) {
     FailSingleInflightWithStatus(repair_inf.get(), fetch_res.status());
     published = true;
     return fetch_res.status();
   }
   auto raw_buf = std::move(fetch_res).ValueOrDie();
-  if (raw_buf->size() != expected_size) {
-    auto st = arrow::Status::IOError("Short read during CRC32C block repair");
-    FailSingleInflightWithStatus(repair_inf.get(), st);
+  auto length_status = detail::ValidateOriginReturnedBuffer(
+      raw_buf, expected_size, expected_size, /*allow_short_read=*/false);
+  if (!length_status.ok()) {
+    FailSingleInflightWithStatus(repair_inf.get(), length_status);
     published = true;
-    return st;
+    return length_status;
   }
 
   auto owned_res = arrow::AllocateBuffer(expected_size);
@@ -1104,11 +1016,12 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::RepairCorrupt
     published = true;
     return owned_res.status();
   }
-  std::shared_ptr<arrow::Buffer> fresh_buf = std::move(owned_res).ValueOrDie();
+  std::shared_ptr<arrow::Buffer> raw_fresh = std::move(owned_res).ValueOrDie();
   if (expected_size > 0) {
     std::memcpy(
-        fresh_buf->mutable_data(), raw_buf->data(), static_cast<size_t>(expected_size));
+        raw_fresh->mutable_data(), raw_buf->data(), static_cast<size_t>(expected_size));
   }
+  std::shared_ptr<arrow::Buffer> fresh_buf = detail::FreezeBlockBuffer(std::move(raw_fresh));
 
   const uint32_t fresh_crc =
       ComputeCrc32c(fresh_buf->data(), static_cast<size_t>(expected_size));
@@ -1121,33 +1034,38 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::RepairCorrupt
   }
 
   ARROW_RETURN_NOT_OK(
-      CompleteInflightAndInsert(repair_inf, fresh_buf, fresh_crc, query_stats));
+      CompleteInflightAndInsert(repair_inf, fresh_buf, fresh_crc, read_context));
   published = true;
-  if (query_stats != nullptr) {
-    query_stats->RecordClaimedMiss(expected_size, served_len);
-    query_stats->RecordCrcRepairedBlock();
+  if (observer != nullptr) {
+    observer->RecordClaimedMiss(expected_size, served_len);
+    observer->RecordCrcRepairedBlock();
   }
   return fresh_buf;
 }
 
-arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
+arrow::Result<int64_t> VersionedBlockCache::Impl::ReadRangeImpl(
     const std::shared_ptr<OriginVersionHandle>& origin,
-    int64_t position,
-    int64_t nbytes,
-    bool allow_short_read,
-    bool is_footer_phase,
-    QueryStatsTracker* query_stats) {
-  if (query_stats != nullptr) {
-    query_stats->RecordLogicalRead(nbytes);
+    int64_t position, int64_t nbytes, bool allow_short_read,
+    const detail::ReadContext* read_context, uint8_t* out,
+    std::shared_ptr<arrow::Buffer>* result, arrow::MemoryPool* pool) {
+  detail::ReadObserver* const observer = ObserverOf(read_context);
+  if (!origin) {
+    return arrow::Status::Invalid("ReadRange requires a version handle");
+  }
+  if (observer != nullptr) {
+    observer->RecordLogicalRead(nbytes);
   }
   if (position < 0 || nbytes < 0) {
     return arrow::Status::Invalid("Negative position or nbytes in ReadRange");
   }
 
   const int64_t file_size = origin->file_size();
+  if (file_size < 0) {
+    return arrow::Status::Invalid("OriginVersionHandle reported negative file_size");
+  }
   if (position >= file_size) {
     if (nbytes == 0 || allow_short_read) {
-      return arrow::AllocateBuffer(0);
+      return 0;
     }
     return arrow::Status::IOError("ReadRange past EOF with allow_short_read=false");
   }
@@ -1158,16 +1076,23 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
   }
   const int64_t to_read = std::min(nbytes, avail);
   if (to_read == 0) {
-    return arrow::AllocateBuffer(0);
+    return 0;
   }
-
-  ARROW_ASSIGN_OR_RAISE(auto out_buf, arrow::AllocateBuffer(to_read));
-  uint8_t* out_ptr = out_buf->mutable_data();
+  if (!result && !out) {
+    return arrow::Status::Invalid("ReadRange requires an output buffer");
+  }
 
   const int64_t first_block = position / config_.block_size;
   const int64_t last_block = (position + to_read - 1) / config_.block_size;
-  if (query_stats != nullptr) {
-    query_stats->AddBlockLookups(last_block - first_block + 1);
+  const int64_t single_block_size =
+      std::min(config_.block_size, file_size - first_block * config_.block_size);
+  const bool slice = result && config_.enable_single_block_zero_copy_slice &&
+                     first_block == last_block &&
+                     static_cast<double>(to_read) >=
+                         config_.min_zero_copy_slice_ratio *
+                             static_cast<double>(single_block_size);
+  if (observer != nullptr) {
+    observer->AddBlockLookups(last_block - first_block + 1);
   }
 
   struct HitSlot {
@@ -1176,28 +1101,32 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
     int64_t served_len = 0;
     bool crc_verified_clean = false;
     std::shared_ptr<CacheEntry> entry;
+    std::shared_ptr<arrow::Buffer> resolved;
   };
   struct WaitSlot {
     int64_t block_offset = 0;
     int64_t served_len = 0;
     std::shared_ptr<InflightEntry> inf;
+    std::shared_ptr<arrow::Buffer> resolved;
   };
 
   std::vector<HitSlot> hits;
   std::vector<WaitSlot> waits;
   std::vector<ClaimSlot> claims;
   std::vector<int64_t> claim_served_lens;
+  std::vector<std::shared_ptr<arrow::Buffer>> claim_buffers;
 
   const size_t span_blocks = static_cast<size_t>(last_block - first_block + 1);
   hits.reserve(span_blocks);
   waits.reserve(span_blocks);
   claims.reserve(span_blocks);
   claim_served_lens.reserve(span_blocks);
+  claim_buffers.reserve(span_blocks);
 
   // Zero-allocation RAII guard installed BEFORE entering classification lock.
   size_t published_idx = 0;
   struct ClaimGuard {
-    VersionedBlockCache* self;
+    VersionedBlockCache::Impl* self;
     const std::vector<ClaimSlot>* claims_ptr;
     size_t* published_ptr;
     ~ClaimGuard() noexcept {
@@ -1221,35 +1150,41 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
 
       BlockKey key{origin->ns(), origin->object_key(), origin->immutable_version(), b_off};
       auto hit_it = map_.find(key);
-      if (hit_it != map_.end() && !hit_it->second.in_ghost && hit_it->second.entry) {
+      const auto repair_crc =
+          hit_it != map_.end() ? hit_it->second.repair_crc : std::nullopt;
+      if (hit_it != map_.end() && hit_it->second.entry && !repair_crc) {
+        (void)LookupExpectedCrcLocked(key);
         auto entry = hit_it->second.entry;
         if (config_.policy == EvictionPolicy::kLru) {
           lru_list_.splice(lru_list_.begin(), lru_list_, entry->queue_it);
         } else {
           entry->freq = std::min(entry->freq + 1, 3);
         }
-        hits.push_back(HitSlot{b, b_off, served_len, false, std::move(entry)});
+        hits.push_back(HitSlot{b, b_off, served_len, false, std::move(entry), nullptr});
         continue;
       }
 
       auto inf_it = inflight_map_.find(key);
       if (inf_it != inflight_map_.end()) {
         saw_foreign_inflight = true;
-        waits.push_back(WaitSlot{b_off, served_len, inf_it->second});
+        waits.push_back(WaitSlot{b_off, served_len, inf_it->second, nullptr});
         continue;
       }
 
       auto inf = std::make_shared<InflightEntry>();
       inf->key = std::move(key);
       inf->expected_size = b_size;
+      inf->expected_crc = repair_crc ? repair_crc : LookupExpectedCrcLocked(inf->key);
       // Push into pre-reserved claims BEFORE publishing into inflight_map_.
       claims.push_back(ClaimSlot{b, b_off, b_size, saw_foreign_inflight, inf});
       claim_served_lens.push_back(served_len);
+      claim_buffers.emplace_back();
       try {
         inflight_map_[inf->key] = inf;
       } catch (...) {
         claims.pop_back();
         claim_served_lens.pop_back();
+        claim_buffers.pop_back();
         throw;
       }
       saw_foreign_inflight = false;
@@ -1292,7 +1227,7 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
     FetchSpan cur;
 
     struct SpanPinsCleanup {
-      VersionedBlockCache* self;
+      VersionedBlockCache::Impl* self;
       std::vector<FetchSpan>* spans_ptr;
       FetchSpan* cur_ptr;
       ~SpanPinsCleanup() noexcept {
@@ -1358,6 +1293,7 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
           auto map_it = map_.find(cand_entry->key);
           if (map_it == map_.end() || map_it->second.in_ghost ||
               map_it->second.entry.get() != cand_entry.get() ||
+              map_it->second.repair_crc ||
               inflight_map_.find(cand_entry->key) != inflight_map_.end()) {
             all_resident_clean = false;
             break;
@@ -1395,9 +1331,10 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
     }
     spans.push_back(std::move(cur));
 
+#if defined(PRC_ENABLE_TEST_HOOKS)
     std::function<void()> after_pin_hook;
     std::function<void(size_t)> before_pub_hook;
-    {
+    if (has_test_hooks_.load(std::memory_order_acquire)) {
       std::lock_guard<std::mutex> hlk(test_hook_mutex_);
       after_pin_hook = after_span_pin_hook_;
       before_pub_hook = before_publish_hook_;
@@ -1405,6 +1342,7 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
     if (after_pin_hook) {
       after_pin_hook();
     }
+#endif
 
     auto fail_remaining_with = [&](const arrow::Status& st) -> arrow::Status {
       FailClaimRangeWithStatus(claims.data(), published_idx, claims.size(), st);
@@ -1413,8 +1351,8 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
     };
 
     for (auto& sp : spans) {
-      auto res = origin->ReadAt(
-          sp.offset, sp.length, /*allow_short_read=*/false, is_footer_phase, query_stats);
+      auto res = InvokeOriginReadAt(
+          *origin, sp.offset, sp.length, /*allow_short_read=*/false, read_context);
       if (!sp.pinned_gap_entries.empty()) {
         std::lock_guard<std::mutex> lk(mutex_);
         ReleaseEntriesPinLocked(&sp.pinned_gap_entries);
@@ -1423,51 +1361,56 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
         return fail_remaining_with(res.status());
       }
       auto span_buf = std::move(res).ValueOrDie();
-      if (span_buf->size() < sp.length) {
-        return fail_remaining_with(
-            arrow::Status::IOError("Short read from origin during block fetch"));
+      auto st = detail::ValidateOriginReturnedBuffer(
+          span_buf, sp.length, sp.length, /*allow_short_read=*/false);
+      if (!st.ok()) {
+        return fail_remaining_with(st);
       }
-      if (sp.hole_bytes > 0 && query_stats != nullptr) {
-        query_stats->AddCoalescedHoleBytes(sp.hole_bytes);
+      if (sp.hole_bytes > 0 && observer != nullptr) {
+        observer->AddCoalescedHoleBytes(sp.hole_bytes);
       }
 
       for (size_t idx = sp.begin_idx; idx < sp.end_idx; ++idx) {
+#if defined(PRC_ENABLE_TEST_HOOKS)
         if (before_pub_hook) {
           before_pub_hook(idx);
         }
+#endif
         const auto& c = claims[idx];
         auto alloc_res = arrow::AllocateBuffer(c.expected_size);
         if (!alloc_res.ok()) {
           return fail_remaining_with(alloc_res.status());
         }
-        std::shared_ptr<arrow::Buffer> block_buf = std::move(alloc_res).ValueOrDie();
+        std::shared_ptr<arrow::Buffer> raw_block = std::move(alloc_res).ValueOrDie();
         if (c.expected_size > 0) {
-          std::memcpy(block_buf->mutable_data(),
+          std::memcpy(raw_block->mutable_data(),
                       span_buf->data() + (c.block_offset - sp.offset),
                       static_cast<size_t>(c.expected_size));
         }
+        std::shared_ptr<arrow::Buffer> block_buf = detail::FreezeBlockBuffer(std::move(raw_block));
         const uint32_t crc =
             ComputeCrc32c(block_buf->data(), static_cast<size_t>(c.expected_size));
 
         // Verify expected_crc AND insert atomically under the same mutex_ in CompleteInflightAndInsert.
         auto pub_st =
-            CompleteInflightAndInsert(c.inf, block_buf, crc, query_stats);
+            CompleteInflightAndInsert(c.inf, block_buf, crc, read_context);
         published_idx = idx + 1;
         if (!pub_st.ok()) {
           return fail_remaining_with(pub_st);
         }
-        CopyBlockOverlapToCaller(*block_buf, c.block_offset, position, to_read, out_ptr);
-        if (query_stats != nullptr) {
-          query_stats->RecordClaimedMiss(c.expected_size, claim_served_lens[idx]);
+        claim_buffers[idx] = std::move(block_buf);
+        if (observer != nullptr) {
+          observer->RecordClaimedMiss(c.expected_size, claim_served_lens[idx]);
         }
       }
     }
   }
 
   // Step 3: Wait on foreign inflight blocks (deadlock-free since our claims are published).
-  for (const auto& w : waits) {
+  for (auto& w : waits) {
     const auto t0 = SteadyClock::now();
     std::unique_lock<std::mutex> ilk(w.inf->mtx);
+#if defined(PRC_ENABLE_TEST_HOOKS)
     struct WaiterCountGuard {
       std::atomic<size_t>* counter;
       ~WaiterCountGuard() { counter->fetch_sub(1, std::memory_order_acq_rel); }
@@ -1477,6 +1420,9 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
       WaiterCountGuard wguard{&active_inflight_waiters_};
       w.inf->cv.wait(ilk, [&]() { return w.inf->done; });
     }
+#else
+    w.inf->cv.wait(ilk, [&]() { return w.inf->done; });
+#endif
     bool waiter_aborted = w.inf->aborted;
     arrow::Status st = w.inf->status;
     std::shared_ptr<arrow::Buffer> block_buf = w.inf->buffer;
@@ -1484,137 +1430,97 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
     const double wait_ms =
         std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
     if (waiter_aborted) {
-      if (query_stats != nullptr) {
-        query_stats->RecordInflightWaitFailure(wait_ms);
+      if (observer != nullptr) {
+        observer->RecordInflightWaitFailure(wait_ms);
       }
       return arrow::Status::IOError("Aborted inflight block fetch");
     }
     if (!st.ok()) {
-      if (query_stats != nullptr) {
-        query_stats->RecordInflightWaitFailure(wait_ms);
+      if (observer != nullptr) {
+        observer->RecordInflightWaitFailure(wait_ms);
       }
       return st;
     }
-    if (query_stats != nullptr) {
-      query_stats->RecordInflightWait(w.served_len, wait_ms);
+    if (!block_buf || block_buf->size() != w.inf->expected_size) {
+      if (observer != nullptr) {
+        observer->RecordInflightWaitFailure(wait_ms);
+      }
+      return arrow::Status::IOError("Waited inflight block has unexpected size");
     }
-    CopyBlockOverlapToCaller(*block_buf, w.block_offset, position, to_read, out_ptr);
+    if (observer != nullptr) {
+      observer->RecordInflightWait(w.served_len, wait_ms);
+    }
+    w.resolved = std::move(block_buf);
   }
 
   // Step 4: Verify CRC32C on resident hits outside mutex_ (self-heal on corruption).
-  for (const auto& h : hits) {
+  for (auto& h : hits) {
     const bool crc_ok =
         h.crc_verified_clean ||
         (ComputeCrc32c(h.entry->data->data(), static_cast<size_t>(h.entry->size_bytes)) ==
          h.entry->crc32c);
     if (crc_ok) {
-      if (query_stats != nullptr) {
-        query_stats->RecordResidentHit(h.served_len);
+      if (observer != nullptr) {
+        observer->RecordResidentHit(h.served_len);
       }
-      CopyBlockOverlapToCaller(*h.entry->data, h.block_offset, position, to_read, out_ptr);
+      h.resolved = h.entry->data;
     } else {
       ARROW_ASSIGN_OR_RAISE(
-          auto repaired_buf,
-          RepairCorruptedBlock(h.entry, h.served_len, origin, is_footer_phase, query_stats));
-      CopyBlockOverlapToCaller(*repaired_buf, h.block_offset, position, to_read, out_ptr);
+          h.resolved,
+          RepairCorruptedBlock(h.entry, h.served_len, origin, read_context));
     }
   }
 
-  return out_buf;
+  // Step 5: Commit resolved blocks to caller buffer or output Buffer only after all blocks succeed.
+  if (slice) {
+    const std::shared_ptr<arrow::Buffer>* single_buf = nullptr;
+    int64_t single_off = 0;
+    if (!claim_buffers.empty()) {
+      single_buf = &claim_buffers[0];
+      single_off = claims[0].block_offset;
+    } else if (!waits.empty()) {
+      single_buf = &waits[0].resolved;
+      single_off = waits[0].block_offset;
+    } else {
+      single_buf = &hits[0].resolved;
+      single_off = hits[0].block_offset;
+    }
+    *result = arrow::SliceBuffer(*single_buf, position - single_off, to_read);
+    return to_read;
+  }
+
+  if (result) {
+    ARROW_ASSIGN_OR_RAISE(auto buffer, arrow::AllocateBuffer(to_read, pool));
+    out = buffer->mutable_data();
+    *result = std::move(buffer);
+  }
+  for (size_t i = 0; i < claims.size(); ++i) {
+    CopyBlockOverlapToCaller(*claim_buffers[i], claims[i].block_offset, position, to_read, out);
+  }
+  for (const auto& w : waits) {
+    CopyBlockOverlapToCaller(*w.resolved, w.block_offset, position, to_read, out);
+  }
+  for (const auto& h : hits) {
+    CopyBlockOverlapToCaller(*h.resolved, h.block_offset, position, to_read, out);
+  }
+
+  return to_read;
 }
 
-bool VersionedBlockCache::CorruptBlockForTesting(const BlockKey& key,
-                                                 int64_t byte_offset_in_block,
-                                                 uint8_t xor_mask) {
-  if (xor_mask == 0U) {
-    return false;
-  }
+bool VersionedBlockCache::Impl::ContainsBlock(const BlockKey& key) const {
   std::lock_guard<std::mutex> lk(mutex_);
   auto it = map_.find(key);
-  if (it == map_.end() || it->second.in_ghost || !it->second.entry) {
-    return false;
-  }
-  const auto& old_entry = it->second.entry;
-  if (old_entry->pin_count > 0 || byte_offset_in_block < 0 ||
-      byte_offset_in_block >= old_entry->size_bytes) {
-    return false;
-  }
-
-  auto copy_res = arrow::AllocateBuffer(old_entry->size_bytes);
-  if (!copy_res.ok()) {
-    return false;
-  }
-  std::shared_ptr<arrow::Buffer> bad_buf = std::move(copy_res).ValueOrDie();
-  std::memcpy(bad_buf->mutable_data(),
-              old_entry->data->data(),
-              static_cast<size_t>(old_entry->size_bytes));
-  bad_buf->mutable_data()[byte_offset_in_block] ^= xor_mask;
-
-  auto bad_entry = std::make_shared<CacheEntry>(*old_entry);
-  bad_entry->data = std::move(bad_buf);
-  it->second.entry = std::move(bad_entry);
-  return true;
+  return it != map_.end() && it->second.entry && !it->second.repair_crc;
 }
 
-bool VersionedBlockCache::ContainsBlock(const BlockKey& key) const {
-  std::lock_guard<std::mutex> lk(mutex_);
-  auto it = map_.find(key);
-  return it != map_.end() && !it->second.in_ghost && it->second.entry != nullptr;
-}
-
-bool VersionedBlockCache::DebugInspectBlockForTesting(const BlockKey& key,
-                                                      bool* in_small,
-                                                      bool* in_main,
-                                                      bool* in_ghost,
-                                                      int* freq) const {
-  std::lock_guard<std::mutex> lk(mutex_);
-  auto it = map_.find(key);
-  if (it == map_.end()) {
-    return false;
-  }
-  if (it->second.in_ghost) {
-    if (in_small) *in_small = false;
-    if (in_main) *in_main = false;
-    if (in_ghost) *in_ghost = true;
-    if (freq) *freq = 0;
-    return true;
-  }
-  const auto& e = it->second.entry;
-  if (!e) {
-    return false;
-  }
-  const bool is_s3 = (config_.policy == EvictionPolicy::kS3Fifo);
-  if (in_small) *in_small = is_s3 && e->in_small;
-  if (in_main) *in_main = is_s3 && !e->in_small;
-  if (in_ghost) *in_ghost = false;
-  if (freq) *freq = e->freq;
-  return true;
-}
-
-std::vector<BlockKey> VersionedBlockCache::DebugQueueOrderForTesting(
-    const std::string& which) const {
-  std::lock_guard<std::mutex> lk(mutex_);
-  const std::list<BlockKey>* lst = nullptr;
-  if (which == "small") {
-    lst = &small_fifo_;
-  } else if (which == "main") {
-    lst = &main_fifo_;
-  } else if (which == "ghost") {
-    lst = &ghost_fifo_;
-  } else {
-    lst = &lru_list_;
-  }
-  return std::vector<BlockKey>(lst->begin(), lst->end());
-}
-
-size_t VersionedBlockCache::CountResidentBlocksForObject(
+size_t VersionedBlockCache::Impl::CountResidentBlocksForObject(
     const std::string& ns,
     const std::string& object_key,
     const std::string& immutable_version) const {
   std::lock_guard<std::mutex> lk(mutex_);
   size_t cnt = 0;
   for (const auto& [k, slot] : map_) {
-    if (!slot.in_ghost && slot.entry && k.ns == ns && k.object_key == object_key &&
+    if (slot.entry && !slot.repair_crc && k.ns == ns && k.object_key == object_key &&
         k.immutable_version == immutable_version) {
       ++cnt;
     }
@@ -1622,7 +1528,7 @@ size_t VersionedBlockCache::CountResidentBlocksForObject(
   return cnt;
 }
 
-CacheStatsSnapshot VersionedBlockCache::SnapshotStats() const {
+CacheStatsSnapshot VersionedBlockCache::Impl::SnapshotStats() const {
   std::lock_guard<std::mutex> lk(mutex_);
   CacheStatsSnapshot s;
   s.block_size = config_.block_size;
@@ -1640,6 +1546,8 @@ CacheStatsSnapshot VersionedBlockCache::SnapshotStats() const {
   s.ghost_entries = ghost_fifo_.size();
   s.inflight_entries = inflight_map_.size();
   s.expected_crc_entries = expected_crc_map_.size();
+  s.max_expected_crc_entries = max_expected_crc_entries_;
+  s.expected_crc_evictions = expected_crc_evictions_;
   s.evictions = evictions_;
   s.promotions_to_main = promotions_to_main_;
   s.crc_corrupt_evictions = crc_corrupt_evictions_;
@@ -1647,20 +1555,64 @@ CacheStatsSnapshot VersionedBlockCache::SnapshotStats() const {
   return s;
 }
 
+// ---------------- VersionedBlockCache ----------------
+
+VersionedBlockCache::VersionedBlockCache(BlockCacheConfig config)
+    : impl_(std::make_unique<Impl>(config)) {}
+
+VersionedBlockCache::~VersionedBlockCache() = default;
+
+const BlockCacheConfig& VersionedBlockCache::config() const { return impl_->config(); }
+
+arrow::Result<std::shared_ptr<arrow::Buffer>> VersionedBlockCache::ReadRange(
+    const std::shared_ptr<OriginVersionHandle>& origin,
+    int64_t position, int64_t nbytes, bool allow_short_read,
+    arrow::MemoryPool* pool) {
+  std::shared_ptr<arrow::Buffer> result;
+  ARROW_ASSIGN_OR_RAISE(auto bytes_read, impl_->ReadRangeImpl(
+      origin, position, nbytes, allow_short_read, nullptr, nullptr, &result, pool));
+  if (bytes_read == 0) {
+    return arrow::AllocateBuffer(0, pool);
+  }
+  return result;
+}
+
+arrow::Result<int64_t> VersionedBlockCache::ReadRangeInto(
+    const std::shared_ptr<OriginVersionHandle>& origin,
+    int64_t position, int64_t nbytes, bool allow_short_read, void* out) {
+  return impl_->ReadRangeImpl(origin, position, nbytes, allow_short_read,
+                              nullptr, static_cast<uint8_t*>(out), nullptr, nullptr);
+}
+
+bool VersionedBlockCache::ContainsBlock(const BlockKey& key) const {
+  return impl_->ContainsBlock(key);
+}
+
+size_t VersionedBlockCache::CountResidentBlocksForObject(
+    const std::string& ns,
+    const std::string& object_key,
+    const std::string& immutable_version) const {
+  return impl_->CountResidentBlocksForObject(ns, object_key, immutable_version);
+}
+
+CacheStatsSnapshot VersionedBlockCache::SnapshotStats() const {
+  return impl_->SnapshotStats();
+}
+
 // ---------------- CachedRandomAccessFile ----------------
 
 CachedRandomAccessFile::CachedRandomAccessFile(std::shared_ptr<OriginVersionHandle> origin,
                                                std::shared_ptr<VersionedBlockCache> cache,
-                                               std::shared_ptr<QueryStatsTracker> query_stats,
                                                arrow::io::IOContext io_context)
     : origin_(std::move(origin)),
       cache_(std::move(cache)),
-      query_stats_(std::move(query_stats)),
       io_context_(std::move(io_context)) {
   if (!origin_ || !cache_) {
     throw std::invalid_argument("CachedRandomAccessFile requires non-null origin and cache");
   }
 }
+
+CachedRandomAccessFile::~CachedRandomAccessFile() = default;
 
 arrow::Status CachedRandomAccessFile::Close() {
   std::lock_guard<std::mutex> lk(stream_mutex_);
@@ -1696,10 +1648,18 @@ arrow::Result<int64_t> CachedRandomAccessFile::GetSize() {
   if (is_closed_.load(std::memory_order_acquire)) {
     return arrow::Status::Invalid("GetSize on closed CachedRandomAccessFile");
   }
-  if (query_stats_) {
-    query_stats_->RecordGetSize();
+  if (read_state_ && read_state_->observer) {
+    read_state_->observer->RecordGetSize();
   }
   return origin_->file_size();
+}
+
+arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>>
+CachedRandomAccessFile::ReadMetadata() {
+  if (closed()) {
+    return arrow::Status::Invalid("ReadMetadata on closed file");
+  }
+  return origin_->ReadMetadata();
 }
 
 arrow::Result<std::shared_ptr<arrow::Buffer>> CachedRandomAccessFile::Read(int64_t nbytes) {
@@ -1707,21 +1667,31 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> CachedRandomAccessFile::Read(int64
   if (is_closed_.load(std::memory_order_relaxed)) {
     return arrow::Status::Invalid("Read on closed CachedRandomAccessFile");
   }
-  const bool footer_phase = is_footer_phase_.load(std::memory_order_acquire);
+  detail::ReadContext ctx;
+  const detail::ReadContext* ctx_ptr = nullptr;
+  if (read_state_) {
+    ctx.is_footer_phase = read_state_->is_footer_phase.load(std::memory_order_acquire);
+    ctx.observer = read_state_->observer.get();
+    ctx_ptr = &ctx;
+  }
+  std::shared_ptr<arrow::Buffer> buf;
   ARROW_ASSIGN_OR_RAISE(
-      auto buf,
-      cache_->ReadRange(
-          origin_, stream_pos_, nbytes, /*allow_short_read=*/true, footer_phase, query_stats_.get()));
+      auto bytes_read,
+      detail::ImplAccess::ImplOf(*cache_).ReadRangeImpl(
+          origin_, stream_pos_, nbytes, /*allow_short_read=*/true, ctx_ptr, nullptr, &buf,
+          io_context_.pool()));
+  if (bytes_read == 0) {
+    ARROW_ASSIGN_OR_RAISE(buf, arrow::AllocateBuffer(0, io_context_.pool()));
+  }
   stream_pos_ += buf->size();
   return buf;
 }
 
 arrow::Result<int64_t> CachedRandomAccessFile::Read(int64_t nbytes, void* out) {
-  ARROW_ASSIGN_OR_RAISE(auto buf, Read(nbytes));
-  if (buf->size() > 0) {
-    std::memcpy(out, buf->data(), static_cast<size_t>(buf->size()));
-  }
-  return buf->size();
+  std::lock_guard lock(stream_mutex_);
+  ARROW_ASSIGN_OR_RAISE(auto bytes_read, ReadAt(stream_pos_, nbytes, out));
+  stream_pos_ += bytes_read;
+  return bytes_read;
 }
 
 arrow::Result<std::shared_ptr<arrow::Buffer>> CachedRandomAccessFile::ReadAt(
@@ -1729,9 +1699,23 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> CachedRandomAccessFile::ReadAt(
   if (is_closed_.load(std::memory_order_acquire)) {
     return arrow::Status::Invalid("ReadAt on closed CachedRandomAccessFile");
   }
-  const bool footer_phase = is_footer_phase_.load(std::memory_order_acquire);
-  return cache_->ReadRange(
-      origin_, position, nbytes, allow_short_read, footer_phase, query_stats_.get());
+  detail::ReadContext ctx;
+  const detail::ReadContext* ctx_ptr = nullptr;
+  if (read_state_) {
+    ctx.is_footer_phase = read_state_->is_footer_phase.load(std::memory_order_acquire);
+    ctx.observer = read_state_->observer.get();
+    ctx_ptr = &ctx;
+  }
+  std::shared_ptr<arrow::Buffer> buf;
+  ARROW_ASSIGN_OR_RAISE(
+      auto bytes_read,
+      detail::ImplAccess::ImplOf(*cache_).ReadRangeImpl(
+          origin_, position, nbytes, allow_short_read, ctx_ptr, nullptr, &buf,
+          io_context_.pool()));
+  if (bytes_read == 0) {
+    return arrow::AllocateBuffer(0, io_context_.pool());
+  }
+  return buf;
 }
 
 arrow::Result<std::shared_ptr<arrow::Buffer>> CachedRandomAccessFile::ReadAt(
@@ -1741,11 +1725,19 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> CachedRandomAccessFile::ReadAt(
 
 arrow::Result<int64_t> CachedRandomAccessFile::ReadAt(
     int64_t position, int64_t nbytes, bool allow_short_read, void* out) {
-  ARROW_ASSIGN_OR_RAISE(auto buf, ReadAt(position, nbytes, allow_short_read));
-  if (buf->size() > 0) {
-    std::memcpy(out, buf->data(), static_cast<size_t>(buf->size()));
+  if (is_closed_.load(std::memory_order_acquire)) {
+    return arrow::Status::Invalid("ReadAt on closed CachedRandomAccessFile");
   }
-  return buf->size();
+  detail::ReadContext ctx;
+  const detail::ReadContext* ctx_ptr = nullptr;
+  if (read_state_) {
+    ctx.is_footer_phase = read_state_->is_footer_phase.load(std::memory_order_acquire);
+    ctx.observer = read_state_->observer.get();
+    ctx_ptr = &ctx;
+  }
+  return detail::ImplAccess::ImplOf(*cache_).ReadRangeImpl(
+      origin_, position, nbytes, allow_short_read, ctx_ptr, static_cast<uint8_t*>(out),
+      nullptr, nullptr);
 }
 
 arrow::Result<int64_t> CachedRandomAccessFile::ReadAt(
@@ -1757,15 +1749,15 @@ arrow::Result<int64_t> CachedRandomAccessFile::ReadAt(
 
 DirectVersionedRandomAccessFile::DirectVersionedRandomAccessFile(
     std::shared_ptr<OriginVersionHandle> origin,
-    std::shared_ptr<QueryStatsTracker> query_stats,
     arrow::io::IOContext io_context)
     : origin_(std::move(origin)),
-      query_stats_(std::move(query_stats)),
       io_context_(std::move(io_context)) {
   if (!origin_) {
     throw std::invalid_argument("DirectVersionedRandomAccessFile requires non-null origin");
   }
 }
+
+DirectVersionedRandomAccessFile::~DirectVersionedRandomAccessFile() = default;
 
 arrow::Status DirectVersionedRandomAccessFile::Close() {
   std::lock_guard<std::mutex> lk(stream_mutex_);
@@ -1801,10 +1793,18 @@ arrow::Result<int64_t> DirectVersionedRandomAccessFile::GetSize() {
   if (is_closed_.load(std::memory_order_acquire)) {
     return arrow::Status::Invalid("GetSize on closed DirectVersionedRandomAccessFile");
   }
-  if (query_stats_) {
-    query_stats_->RecordGetSize();
+  if (read_state_ && read_state_->observer) {
+    read_state_->observer->RecordGetSize();
   }
   return origin_->file_size();
+}
+
+arrow::Result<std::shared_ptr<const arrow::KeyValueMetadata>>
+DirectVersionedRandomAccessFile::ReadMetadata() {
+  if (closed()) {
+    return arrow::Status::Invalid("ReadMetadata on closed file");
+  }
+  return origin_->ReadMetadata();
 }
 
 arrow::Result<std::shared_ptr<arrow::Buffer>> DirectVersionedRandomAccessFile::Read(
@@ -1813,24 +1813,16 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> DirectVersionedRandomAccessFile::R
   if (is_closed_.load(std::memory_order_relaxed)) {
     return arrow::Status::Invalid("Read on closed DirectVersionedRandomAccessFile");
   }
-  if (query_stats_) {
-    query_stats_->RecordLogicalRead(nbytes);
-  }
-  const bool footer_phase = is_footer_phase_.load(std::memory_order_acquire);
-  ARROW_ASSIGN_OR_RAISE(
-      auto buf,
-      origin_->ReadAt(
-          stream_pos_, nbytes, /*allow_short_read=*/true, footer_phase, query_stats_.get()));
+  ARROW_ASSIGN_OR_RAISE(auto buf, ReadAt(stream_pos_, nbytes, /*allow_short_read=*/true));
   stream_pos_ += buf->size();
   return buf;
 }
 
 arrow::Result<int64_t> DirectVersionedRandomAccessFile::Read(int64_t nbytes, void* out) {
-  ARROW_ASSIGN_OR_RAISE(auto buf, Read(nbytes));
-  if (buf->size() > 0) {
-    std::memcpy(out, buf->data(), static_cast<size_t>(buf->size()));
-  }
-  return buf->size();
+  std::lock_guard lock(stream_mutex_);
+  ARROW_ASSIGN_OR_RAISE(auto bytes_read, ReadAt(stream_pos_, nbytes, out));
+  stream_pos_ += bytes_read;
+  return bytes_read;
 }
 
 arrow::Result<std::shared_ptr<arrow::Buffer>> DirectVersionedRandomAccessFile::ReadAt(
@@ -1838,11 +1830,27 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> DirectVersionedRandomAccessFile::R
   if (is_closed_.load(std::memory_order_acquire)) {
     return arrow::Status::Invalid("ReadAt on closed DirectVersionedRandomAccessFile");
   }
-  if (query_stats_) {
-    query_stats_->RecordLogicalRead(nbytes);
+  detail::ReadContext ctx;
+  const detail::ReadContext* ctx_ptr = nullptr;
+  if (read_state_) {
+    ctx.is_footer_phase = read_state_->is_footer_phase.load(std::memory_order_acquire);
+    ctx.observer = read_state_->observer.get();
+    ctx_ptr = &ctx;
+    if (ctx.observer != nullptr) {
+      ctx.observer->RecordLogicalRead(nbytes);
+    }
   }
-  const bool footer_phase = is_footer_phase_.load(std::memory_order_acquire);
-  return origin_->ReadAt(position, nbytes, allow_short_read, footer_phase, query_stats_.get());
+  ARROW_ASSIGN_OR_RAISE(
+      const int64_t max_expected,
+      detail::ValidateOriginReadWindow(position, nbytes, origin_->file_size(), allow_short_read));
+  if (max_expected == 0) {
+    return arrow::AllocateBuffer(0, io_context_.pool());
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      auto buf, InvokeOriginReadAt(*origin_, position, nbytes, allow_short_read, ctx_ptr));
+  ARROW_RETURN_NOT_OK(
+      detail::ValidateOriginReturnedBuffer(buf, nbytes, max_expected, allow_short_read));
+  return buf;
 }
 
 arrow::Result<std::shared_ptr<arrow::Buffer>> DirectVersionedRandomAccessFile::ReadAt(
@@ -1852,16 +1860,58 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> DirectVersionedRandomAccessFile::R
 
 arrow::Result<int64_t> DirectVersionedRandomAccessFile::ReadAt(
     int64_t position, int64_t nbytes, bool allow_short_read, void* out) {
-  ARROW_ASSIGN_OR_RAISE(auto buf, ReadAt(position, nbytes, allow_short_read));
-  if (buf->size() > 0) {
-    std::memcpy(out, buf->data(), static_cast<size_t>(buf->size()));
+  if (is_closed_.load(std::memory_order_acquire)) {
+    return arrow::Status::Invalid("ReadAt on closed DirectVersionedRandomAccessFile");
   }
-  return buf->size();
+  detail::ReadContext ctx;
+  const detail::ReadContext* ctx_ptr = nullptr;
+  if (read_state_) {
+    ctx.is_footer_phase = read_state_->is_footer_phase.load(std::memory_order_acquire);
+    ctx.observer = read_state_->observer.get();
+    ctx_ptr = &ctx;
+    if (ctx.observer != nullptr) {
+      ctx.observer->RecordLogicalRead(nbytes);
+    }
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      const int64_t max_expected,
+      detail::ValidateOriginReadWindow(position, nbytes, origin_->file_size(), allow_short_read));
+  if (max_expected == 0) {
+    return 0;
+  }
+  if (!out) {
+    return arrow::Status::Invalid("ReadAt requires an output buffer");
+  }
+  ARROW_ASSIGN_OR_RAISE(
+      const int64_t bytes_read,
+      InvokeOriginReadAtInto(*origin_, position, max_expected, allow_short_read, out, ctx_ptr));
+  ARROW_RETURN_NOT_OK(
+      detail::ValidateOriginReturnedLength(bytes_read, nbytes, max_expected, allow_short_read));
+  return bytes_read;
 }
 
 arrow::Result<int64_t> DirectVersionedRandomAccessFile::ReadAt(
     int64_t position, int64_t nbytes, void* out) {
   return ReadAt(position, nbytes, /*allow_short_read=*/true, out);
+}
+
+arrow::Result<std::shared_ptr<arrow::io::RandomAccessFile>> OpenVersionedRandomAccessFile(
+    std::shared_ptr<OriginVersionHandle> origin,
+    std::shared_ptr<VersionedBlockCache> cache,
+    CacheOpenOptions options,
+    arrow::io::IOContext io_context) {
+  if (!origin) {
+    return arrow::Status::Invalid("A version handle is required");
+  }
+  if (options.bypass_cache) {
+    return std::make_shared<DirectVersionedRandomAccessFile>(
+        std::move(origin), std::move(io_context));
+  }
+  if (!cache) {
+    return arrow::Status::Invalid("A cache is required unless bypass is enabled");
+  }
+  return std::make_shared<CachedRandomAccessFile>(
+      std::move(origin), std::move(cache), std::move(io_context));
 }
 
 }  // namespace prc

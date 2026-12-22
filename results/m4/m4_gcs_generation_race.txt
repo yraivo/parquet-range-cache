@@ -1,0 +1,21 @@
+[run] Same-region GCS generation race verification
+vm_zone=us-central1-a nofile=65536
+object=gs://<us-central1-test-bucket>/prc-m4-generation-race/0856b1f4bc9d4c7ebc0f2edf6ffe737a/payload.bin
+bucket_metadata HTTP=200 location=us-central1 versioning=None
+write_A status=OK bytes=4194304 ms=214.370
+open_A status=OK bytes=4194304 ms=132.640
+open_A generation=1796628664363103 OpenInputFile_ms=132.425 ReadMetadata_ms=0.037 GetSize_ms=0.000
+warm_A_block_0 status=OK bytes=1048576 ms=122.678
+warm_A block_0_matches=true resident_blocks=1
+overwrite_B status=OK bytes=4194304 ms=221.166
+old_A_cached_block_0 status=OK bytes=1048576 ms=0.312
+old_A_uncached_blocks_1_to_3 status=IOError bytes=0 ms=27.927
+old_A_uncached requested_bytes=3145728 errno=2 generation_not_found=true
+open_B status=OK bytes=4194304 ms=27.907
+open_B generation=1796628664833723 OpenInputFile_ms=27.852 ReadMetadata_ms=0.013 GetSize_ms=0.000
+new_B_blocks_0_to_3 status=OK bytes=4194304 ms=187.105
+verify old_cached_matches=true new_exact_match=true generations_distinct=true resident_blocks=5
+verify status=OK
+verifier exit=0
+cleanup generation=1796628664833723 HTTP=204
+cleanup read_current_HTTP=404 readable_versions_remaining=0 ms=200.466

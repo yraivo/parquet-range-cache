@@ -15,19 +15,19 @@ Apache Arrow C++ 自带的 `PreBuffer`（含 `CacheOptions::MakeFromNetworkMetri
 
 ---
 
-## 二、 核心设计与正确性保证
+## 二、核心设计
 
-- **版本锁死防串读（`VersionedObjectStore` + `OriginVersionHandle`）**：打开文件时一次性绑定 `(namespace, object_key, immutable_version, file_size)`；查询中途即使同名对象发布了新版本，或同代其他 Reader 调用 `Close()`，在途查询仍严格读取打开时那一代的数据块。
-- **无环单飞并发合并（Singleflight）**：缓存键为 `(ns, object_key, immutable_version, block_offset)`（默认 `1 MiB` 固定块，文件末尾短块按实际字节计费）。多线程重叠读取时，`ReadRange` 在进入分类锁前挂好零分配异常守卫，**先把本线程认领的全部缺块回源发布并唤醒别人，最后再去等待他人的在途块**，从锁顺序上消除互等死锁。
-- **只读块载荷与零分配 `Small -> Ghost` 切换**：块数据发布后只读不变；`InsertBlockLocked` 在淘汰前预分配好链表节点与哈希槽句柄，`CacheSlot` 将幽灵槽标记与 `CacheEntry::data` 解耦，淘汰全程零堆分配且不干扰锁外并发读。
-- **`CRC32C` 静默坏块自愈**：首次回源发布未超容量上限的块时登记不可变原 `CRC32C`（运行时自动识别硬件 `SSE4.2` 指令或回退软件表），后续每次命中必重算；检出比特翻转后自动剔除坏块并按原版本单飞重拉修复，若源端返回同长错 `CRC32C` 数据则原子拦截报错。
-- **按字节配额的 `S3-FIFO` 与可选跨洞合并开关**：在相等**驻留块数据预算**下对比 `LRU` 与 `S3-FIFO`（`Small` 目标 `10%`、`Main` 上限 `90%`、`Ghost` 仅记无数据键，驱逐检查到 `Small` 队首且 `freq >= 2` 时晋升 `Main`）；支持在单飞认领后按单洞上限与累计多读比合并相邻缺块（跨洞期间自动钉住干净命中块防并发淘汰）。
+- **版本绑定**。缓存键是 `(ns, object_key, immutable_version, block_offset)`。GCS 从同一个打开句柄读取完整对象名、`generation` 和长度，后续回源继续使用该句柄。嵌套 `SubTreeFileSystem` 按完整对象名区分同名相对路径。Reader 的 `Close()` 只关闭该 Reader。
+- **单飞回源**。读请求先认领缺块，发布自己负责的块后再等他人的在途块。异常守卫会清理未发布的认领并唤醒等待者。
+- **直写与切片**。缓存读在所有块校验通过后直接写入调用方缓冲区。热命中无需分配 Arrow 输出缓冲区。单块切片默认关闭，开启后按实际块长使用 `50%` 的默认阈值，可在 `[0, 1]` 调整。切片的父块为只读 `arrow::Buffer`。
+- **CRC32C 修复**。检出驻留坏块时先保存原校验值，再允许摘除坏块。历史表的空间全被待修项占用时，坏块槽位留在驻留预算中，禁止命中和淘汰。重读继续比对原校验值，直到从源端取得正确字节。
+- **淘汰与绕过**。LRU 和 S3-FIFO 共享按实际字节计费的驻留预算。读缺块时可以合并相邻的回源区间。已知的一次性冷扫可用 `CacheOpenOptions{.bypass_cache = true}` 读精确区间。
 
 ---
 
 ## 三、 核心实测结果与诚实盈亏边界
 
-全部实验基于公开 NYC TLC 2024-01 黄车 Parquet 数据集（官方 `3` 大块原表 `47.65 MiB` + 同源 `ZSTD` `46` 小块带统计索引样本 `51.68 MiB`），在经独立吞吐与排队校准的 `8` 并发槽模拟慢网（每连接 `35 ms TTFB + 128 MiB/s` 及全局共享 `256 MiB/s`）与本地零注入后端上实测，每条查询校验行数、精确聚合值与行多重集哈希，且与后端流量计数器 `100%` 对账：
+M1–M3 基准基于公开 NYC TLC 2024-01 黄车 Parquet 数据集（官方 `3` 大块原表 `47.65 MiB` + 同源 `ZSTD` `46` 小块带统计索引样本 `51.68 MiB`），在经独立吞吐与排队校准的 `8` 并发槽模拟慢网（每连接 `35 ms TTFB + 128 MiB/s` 及全局共享 `256 MiB/s`）与本地零注入后端上实测，每条查询校验行数、精确聚合值与行多重集哈希，且与后端流量计数器 `100%` 对账：
 
 1. **Arrow 原生预读基线（`M1`）**：`LazyDefaults()` 因默认 `lazy = true, prefetch_limit = 0` 退化为单并发串行读（原表 `Q1` `705.60 ms`），仅改为急切并发 `Defaults()` 即降至 **`184.78 ms`**；`MakeFromNetworkMetrics(35, 128)`（空洞阈值放大至 `4.48 MiB`）在 46 小块表上把数据 GET 从 `183` 压成 `2`（含 Footer 为 `185 -> 4`），耗时从 `905.17 ms` 降至 **`493.97 ms`（下降 `45.4%`，快 `1.83x`）**，但在 3 大块原表上因多读 `38%`（`Q1`）至 `51%`（`Q2`）无关列字节，分别反慢至 `234.37 ms` 与 `297.37 ms`。
 2. **跨查询复用与抗扫描污染（`M2` / `M3`，`16 MiB` 驻留块数据预算）**：
@@ -37,34 +37,52 @@ Apache Arrow C++ 自带的 `PreBuffer`（含 `CacheOptions::MakeFromNetworkMetri
    - **预算双端边界（`12 / 16 / 32 / 48 MiB`）**：压到 `< 热集` 的 `12 MiB` 时两套策略均缺页失速（`S3-FIFO` `54.44 ms`、`LRU` `99.19 ms`）；`32 MiB` 下 `S3-FIFO` 扫中与恢复首轮仍分别快 `8.9x` 与 `9.8x`；放宽到装得下“热集 + 单轮冷扫”的 `48 MiB` 时，周期单分区扫描（`18.49 vs 17.59 ms`）与并发扫前段（`17.64 vs 18.31 ms`）打平，但 6 分区长扫结束后 `48 MiB` `LRU` 热块仍归零，恢复首轮 `S3-FIFO` 仍快 **`9.5x`**（`18.42 vs 175.73 ms`）。
    - **上层预读窗口 × 底层跨洞合并**：上层用 `Defaults (8 KiB)` 小窗口时请求过碎，底层补洞恒为 `0 B`；上层开 `4.48 MiB` 宽窗口时，若前序查询留下分散 `2–3 MiB` 缓存岛（`Q3 -> Q1`），开 `4 MiB` 补洞（重读 `14 MiB`）把回源 GET 从 `8.0` 压到 `2.0`，在 `MakeFromNetworkMetrics` 与固定 `32 MiB` 上限控制组分别净赚 **`81.27 ms`**（`516.04 -> 434.77 ms`）与 **`60.75 ms`**（`422.91 -> 362.16 ms`）；但若缓存聚成 `7 MiB` 连续大岛（`Q2 -> Q1`）却强开 `8 MiB` 补洞（重读 `9 MiB`），反比关补洞慢 **`24.15 ms`**（`411.33 -> 435.48 ms`），在 `256 MiB/s` 共享带宽下开补洞同样倒贴。
    - **一次性冷扫与本地零延迟边界**：纯一次性冷扫下，`1 MiB` 块缓存因块对齐多读 `+47.8%` 字节，比无缓存直读（`187.20 ms`）慢 `10.1–14.0 ms`；本地微基准测得 `memcpy` `7.00 GiB/s`、硬件 `SSE4.2 CRC32C` `10.15 GiB/s`（热 `Q2` 累计 `31` 次块命中串行折算约 `3.6 ms`），预热宿主页缓存后零注入直读 `16.63 ms` 略快于缓存热命中 `17.35–17.49 ms`，数据已在宿主页缓存中时无需再垫应用态块缓存。
-   - **长扫内存实测**：独立子进程连扫 `64` 个不同分区后，驻留块数据严格锁在 `16.00 MiB`，历史块校验表 `expected_crc_entries` 记 `2,112` 项，整进程 Private 峰值 `168.60 MiB`（对比重复扫单键组 `153.18 MiB`、无缓存 Arrow 基线 `117.93 MiB`）。
+   - **长扫内存与有界元数据（`M3` / `M4`）**：`M3` 独立子进程连扫 `64` 个不同分区后，驻留块数据严格锁在 `16.00 MiB`，无上界时历史校验表 `expected_crc_entries` 涨至 `2,112` 项（整进程 Private 峰值 `168.60 MiB` vs 重复单键组 `153.18 MiB`、无缓存基线 `117.93 MiB`）；`M4` 为 `expected_crc_map_` 补齐默认上界（`16 MiB` / `1 MiB` 块下封顶 `512` 项）与非驻留优先淘汰。
+4. **M4 验收**
+   - Ubuntu 24.04 x86_64 上用 Clang 18.1.3 分别从空目录构建。CTest 中 ASan+UBSan（含泄漏检测）用时 `1.12 s`，TSan 用时 `5.65 s`。两次 CTest 均通过 `2/2`，覆盖 M2 四组用例和 M4 的 13 项 GoogleTest。使用 Arrow `system` 内存池时，所列测试未报告内存错误、泄漏或数据竞争。wheel 中的 Arrow/Parquet 动态库为预编译库。[ASan+UBSan 日志](results/m4/m4_linux_asan_ubsan.txt#L149) · [TSan 日志](results/m4/m4_linux_tsan.txt#L149)
+   - `us-central1` 将 4 MiB 的 generation `1796628664363103` 覆盖为等长的 `1796628664833723`。旧句柄读热块逐字节匹配 A（`0.312 ms`），读未缓存的 3 MiB 返回 `IOError/ENOENT`（`27.927 ms`）。新句柄的 4 MiB 全量匹配 B（`187.105 ms`）。删除返回 `HTTP 204`，复查当前对象返回 `HTTP 404`，剩余可读版本为 0。[GCS 日志](results/m4/m4_gcs_generation_race.txt#L7-L21)
+   - Windows Release CTest 通过 `2/2`（`0.34 s`），M1 probe 和 M2 独立回归也通过。[Windows 日志](results/m4/m4_windows_regression.txt#L157)
 
 ---
 
 ## 四、 目录结构与一键复跑
 
 ### 环境要求
-- Windows 10/11 x64，`Visual Studio 2022 Build Tools`（MSVC C++20 工作负载）、`CMake >= 3.24`、`Ninja`
-- `Python >= 3.8`（仅用标准库下载并校验固定 SHA-256 的公开 NYC TLC Parquet 样本与 `pyarrow-26.0.1` 官方轮子内预编译 C++ 库，运行时零 Python 依赖）
+- **Windows**：Windows 10/11 x64，`Visual Studio 2022 Build Tools`（MSVC C++20）、`CMake >= 3.24`、`Ninja`、`Python >= 3.8`
+- **Linux**：Ubuntu 24.04 x86_64（或兼容发行版），`Clang >= 17` / `GCC >= 12`、`CMake >= 3.24`、`Ninja`、解压后的 `pyarrow-26.0.1` Linux wheel（或系统已安装的 Arrow/Parquet C++ 包）
 
 ### 快速复跑命令
 
-在仓库根目录下打开 PowerShell 执行：
+Windows PowerShell：
 
 ```powershell
-# 1. 复跑 M1：原生 C++20 探针、慢网模拟器校准与 Arrow 原生预读基线（输出至 results/m1/）
+# 1. 复跑 M1–M3 基准（分别输出至 results/m1/、results/m2/、results/m3/）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_m1.ps1
-
-# 2. 复跑 M2：四组故障注入/边界单测与 16 MiB 跨查询缓存主对照（输出至 results/m2/）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_m2.ps1
-
-# 3. 复跑 M3：子进程内存探测、三项分离消融与本地零延迟 CPU 快检（输出至 results/m3/）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/run_m3.ps1
+
+# 2. 构建并运行 CTest（含 M2 四组故障单测 + M4 十三项 GoogleTest）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build.ps1
+ctest --test-dir build/win-x64-release --output-on-failure -V
+```
+
+Linux（独立目录跑通 `ASan+UBSan` 与 `TSan`）：
+
+```bash
+wheel_dir=third_party/linux-pyarrow
+bash scripts/run_m4_linux.sh asan-ubsan "$wheel_dir"
+bash scripts/run_m4_linux.sh tsan "$wheel_dir"
+```
+
+导出干净公开仓库（支持平铺复制或重建 `M1 -> M2 -> M3 -> M4` 四阶段提交）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/export_public_repo.ps1 -DestDir ./export-check -InitGitCommits
 ```
 
 ### 核心文件导航
-- **核心实现与模拟后端**：[`src/versioned_block_cache.hpp`](src/versioned_block_cache.hpp) · [`src/versioned_block_cache.cpp`](src/versioned_block_cache.cpp) · [`src/simulated_file.hpp`](src/simulated_file.hpp) · [`src/simulated_file.cpp`](src/simulated_file.cpp)
-- **单测与三阶段基准入口**：[`src/m2_cache_test.cpp`](src/m2_cache_test.cpp) · [`src/probe_main.cpp`](src/probe_main.cpp) · [`src/m1_bench_main.cpp`](src/m1_bench_main.cpp) · [`src/m2_bench_main.cpp`](src/m2_bench_main.cpp) · [`src/m3_bench_main.cpp`](src/m3_bench_main.cpp)
-- **构建与自动化脚本**：[`CMakeLists.txt`](CMakeLists.txt) · [`scripts/setup_m1_inputs.py`](scripts/setup_m1_inputs.py) · [`scripts/build.ps1`](scripts/build.ps1) · [`scripts/run_m1.ps1`](scripts/run_m1.ps1) · [`scripts/run_m2.ps1`](scripts/run_m2.ps1) · [`scripts/run_m3.ps1`](scripts/run_m3.ps1) · [`scripts/export_public_repo.ps1`](scripts/export_public_repo.ps1)
-- **完整实验台账与技术走查包**：[`RUNLOG.md`](RUNLOG.md) · [`STUDY_PACK.md`](STUDY_PACK.md)
-- **归档 CSV 与运行日志**：[`results/m1/`](results/m1/) · [`results/m2/`](results/m2/) · [`results/m3/`](results/m3/)
+- **对外组件头文件**：[`include/parquet_range_cache/block_cache.hpp`](include/parquet_range_cache/block_cache.hpp) · [`include/parquet_range_cache/caching_file_system.hpp`](include/parquet_range_cache/caching_file_system.hpp) · [`include/parquet_range_cache/gcs_versioned_handle.hpp`](include/parquet_range_cache/gcs_versioned_handle.hpp)
+- **核心实现与适配器**：[`src/versioned_block_cache.cpp`](src/versioned_block_cache.cpp) · [`src/block_cache_internal.hpp`](src/block_cache_internal.hpp) · [`src/caching_file_system.cpp`](src/caching_file_system.cpp) · [`src/gcs_versioned_handle.cpp`](src/gcs_versioned_handle.cpp) · [`src/arrow_file_origin.hpp`](src/arrow_file_origin.hpp) · [`src/simulated_file.cpp`](src/simulated_file.cpp)
+- **单测、GCS 验证与基准入口**：[`src/m2_cache_test.cpp`](src/m2_cache_test.cpp) · [`src/m4_cache_test.cpp`](src/m4_cache_test.cpp) · [`src/cache_test_support.cpp`](src/cache_test_support.cpp) · [`src/m4_gcs_race_verify.cpp`](src/m4_gcs_race_verify.cpp) · [`src/probe_main.cpp`](src/probe_main.cpp) · [`src/m1_bench_main.cpp`](src/m1_bench_main.cpp) · [`src/m2_bench_main.cpp`](src/m2_bench_main.cpp) · [`src/m3_bench_main.cpp`](src/m3_bench_main.cpp)
+- **构建与自动化脚本**：[`CMakeLists.txt`](CMakeLists.txt) · [`scripts/setup_m1_inputs.py`](scripts/setup_m1_inputs.py) · [`scripts/build.ps1`](scripts/build.ps1) · [`scripts/run_m1.ps1`](scripts/run_m1.ps1) · [`scripts/run_m2.ps1`](scripts/run_m2.ps1) · [`scripts/run_m3.ps1`](scripts/run_m3.ps1) · [`scripts/run_m4_linux.sh`](scripts/run_m4_linux.sh) · [`scripts/run_m4_gcs.py`](scripts/run_m4_gcs.py) · [`scripts/export_public_repo.ps1`](scripts/export_public_repo.ps1)
+- **实验台账、面试技术包与归档结果**：[`RUNLOG.md`](RUNLOG.md) · [`STUDY_PACK.md`](STUDY_PACK.md) · [`results/m1/`](results/m1/) · [`results/m2/`](results/m2/) · [`results/m3/`](results/m3/) · [`results/m4/`](results/m4/)

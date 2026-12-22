@@ -1,0 +1,249 @@
+[run] scripts/build.ps1 Release
+[toolchain] VS2022 BuildTools version=17.14.37314.3 build_type=Release
+[toolchain] WindowsSdkVersion=10.0.26100.0\ VCToolsVersion=14.44.35207 
+用于 x64 的 Microsoft (R) C/C++ 优化编译器 19.44.35227 版
+版权所有(C) Microsoft Corporation。保留所有权利。
+-- The CXX compiler identification is MSVC 19.44.35227.0
+-- Detecting CXX compiler ABI info
+-- Detecting CXX compiler ABI info - done
+-- Check for working CXX compiler: <toolchain> - skipped
+-- Detecting CXX compile features
+-- Detecting CXX compile features - done
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD
+-- Performing Test CMAKE_HAVE_LIBC_PTHREAD - Failed
+-- Looking for pthread_create in pthreads
+-- Looking for pthread_create in pthreads - not found
+-- Looking for pthread_create in pthread
+-- Looking for pthread_create in pthread - not found
+-- Found Threads: TRUE
+-- The C compiler identification is MSVC 19.44.35227.0
+-- Detecting C compiler ABI info
+-- Detecting C compiler ABI info - done
+-- Check for working C compiler: <toolchain> - skipped
+-- Detecting C compile features
+-- Detecting C compile features - done
+-- Configuring done (4.6s)
+-- Generating done (0.1s)
+-- Build files have been written to: <project>/build/win-x64-release
+[1/33] Building CXX object CMakeFiles\prc_m2_tests.dir\src\m2_cache_test_main.cpp.obj
+[2/33] Building CXX object _deps\googletest-build\googletest\CMakeFiles\gtest_main.dir\src\gtest_main.cc.obj
+[3/33] Building CXX object _deps\googletest-build\googlemock\CMakeFiles\gmock_main.dir\src\gmock_main.cc.obj
+[4/33] Building CXX object CMakeFiles\prc_cache_core.dir\src\gcs_versioned_handle.cpp.obj
+[5/33] Building CXX object CMakeFiles\prc_test_support.dir\src\simulated_file.cpp.obj
+[6/33] Building CXX object CMakeFiles\prc_test_support.dir\src\cache_test_support.cpp.obj
+[7/33] Building CXX object CMakeFiles\prc_m4_gcs_race_verify.dir\src\m4_gcs_race_verify.cpp.obj
+[8/33] Building CXX object _deps\googletest-build\googlemock\CMakeFiles\gmock_main.dir\src\gmock-all.cc.obj
+[9/33] Building CXX object CMakeFiles\prc_cache_core.dir\src\caching_file_system.cpp.obj
+[10/33] Building CXX object _deps\googletest-build\googlemock\CMakeFiles\gmock.dir\src\gmock-all.cc.obj
+[11/33] Building CXX object CMakeFiles\prc_footer_probe.dir\src\probe_main.cpp.obj
+[12/33] Linking CXX executable prc_footer_probe.exe
+[13/33] Building CXX object CMakeFiles\prc_cache_core.dir\src\versioned_block_cache.cpp.obj
+[14/33] Linking CXX static library prc_cache_core.lib
+[15/33] Linking CXX static library prc_test_support.lib
+[16/33] Linking CXX executable prc_m4_gcs_race_verify.exe
+[17/33] Building CXX object _deps\googletest-build\googletest\CMakeFiles\gtest.dir\src\gtest-all.cc.obj
+[18/33] Linking CXX static library lib\gtest.lib
+[19/33] Linking CXX static library lib\gtest_main.lib
+[20/33] Building CXX object _deps\googletest-build\googlemock\CMakeFiles\gmock.dir\__\googletest\src\gtest-all.cc.obj
+[21/33] Linking CXX static library lib\gmock.lib
+[22/33] Building CXX object _deps\googletest-build\googlemock\CMakeFiles\gmock_main.dir\__\googletest\src\gtest-all.cc.obj
+[23/33] Linking CXX static library lib\gmock_main.lib
+[24/33] Building CXX object CMakeFiles\prc_m2_bench.dir\src\m2_bench_main.cpp.obj
+[25/33] Building CXX object CMakeFiles\prc_m1_bench.dir\src\m1_bench_main.cpp.obj
+[26/33] Linking CXX executable prc_m2_bench.exe
+[27/33] Building CXX object CMakeFiles\prc_cache_test_cases.dir\src\m2_cache_test.cpp.obj
+[28/33] Linking CXX executable prc_m1_bench.exe
+[29/33] Linking CXX executable prc_m2_tests.exe
+[30/33] Building CXX object CMakeFiles\prc_m4_gtest.dir\src\m4_cache_test.cpp.obj
+[31/33] Linking CXX executable prc_m4_gtest.exe
+[32/33] Building CXX object CMakeFiles\prc_m3_bench.dir\src\m3_bench_main.cpp.obj
+[33/33] Linking CXX executable prc_m3_bench.exe
+[ok] Build succeeded in build/win-x64-release
+[exit] scripts/build.ps1 Release code=0
+[run] ctest --test-dir build/win-x64-release --output-on-failure -V
+UpdateCTestConfiguration  from :<project>/build/win-x64-release/DartConfiguration.tcl
+Test project <project>/build/win-x64-release
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 1
+    Start 1: prc_m2_tests
+
+1: Test command: <project>\build\win-x64-release\prc_m2_tests.exe
+1: Working Directory: <project>/build/win-x64-release
+1: Environment variable modifications: 
+1:  PATH=path_list_prepend:<project>/third_party/pyarrow-26.0.1-cp311-win_amd64/pyarrow.libs
+1:  PATH=path_list_prepend:<project>/third_party/pyarrow-26.0.1-cp311-win_amd64/pyarrow
+1: Test timeout computed to be: 120
+1: === Running M2 Versioned Block Cache Fault-Injection & Invariant Tests ===
+1: [INFO] cpu_sse42=true
+1: [INFO] arrow_memory_pool=mimalloc
+1: [RUN] Test1...
+1: [PASS] Fault Injection #1: Overlapping concurrent singleflight (each block fetched 1x, wait_hits=23) + deterministic short-read & mid-publish exception recovery.
+1: [RUN] Test2...
+1: [PASS] Fault Injection #2: Mid-query version swap, immutable version identity, collision-free keys, and Reader Close() isolation verified.
+1: [RUN] Test3...
+1: [PASS] Fault Injection #3: Single-bit CRC32C corruption, 8-thread deterministic repair waiting, and bad-origin expected-CRC enforcement passed.
+1: [RUN] Test4...
+1: [PASS] Invariant #4: Edge capacities, S3-FIFO Main cap & scan resistance (9/9 vs 0/9), and pinned/foreign-inflight hole-coalescing boundaries passed.
+1: ALL M2 UNIT & FAULT-INJECTION TESTS PASSED.
+1/2 Test #1: prc_m2_tests .....................   Passed    0.19 sec
+test 2
+    Start 2: prc_m4_gtest
+
+2: Test command: <project>\build\win-x64-release\prc_m4_gtest.exe
+2: Working Directory: <project>/build/win-x64-release
+2: Environment variable modifications: 
+2:  PATH=path_list_prepend:<project>/third_party/pyarrow-26.0.1-cp311-win_amd64/pyarrow.libs
+2:  PATH=path_list_prepend:<project>/third_party/pyarrow-26.0.1-cp311-win_amd64/pyarrow
+2: Test timeout computed to be: 120
+2: Running main() from <project>\build\win-x64-release\_deps\googletest-src\googletest\src\gtest_main.cc
+2: [==========] Running 13 tests from 5 test suites.
+2: [----------] Global test environment set-up.
+2: [----------] 1 test from Singleflight
+2: [ RUN      ] Singleflight.EightOverlappingReadersAndFailureRecovery
+2: [PASS] Fault Injection #1: Overlapping concurrent singleflight (each block fetched 1x, wait_hits=23) + deterministic short-read & mid-publish exception recovery.
+2: [       OK ] Singleflight.EightOverlappingReadersAndFailureRecovery (38 ms)
+2: [----------] 1 test from Singleflight (38 ms total)
+2: 
+2: [----------] 2 tests from VersionedReads
+2: [ RUN      ] VersionedReads.OverwriteAndReaderCloseIsolation
+2: [PASS] Fault Injection #2: Mid-query version swap, immutable version identity, collision-free keys, and Reader Close() isolation verified.
+2: [       OK ] VersionedReads.OverwriteAndReaderCloseIsolation (27 ms)
+2: [ RUN      ] VersionedReads.OneTimeClosedInitRetriesOnFailureThenAllowsParallelRangeReads
+2: [       OK ] VersionedReads.OneTimeClosedInitRetriesOnFailureThenAllowsParallelRangeReads (0 ms)
+2: [----------] 2 tests from VersionedReads (28 ms total)
+2: 
+2: [----------] 4 tests from Integrity
+2: [ RUN      ] Integrity.SingleBitRepairAndBadOriginDuringEviction
+2: [PASS] Fault Injection #3: Single-bit CRC32C corruption, 8-thread deterministic repair waiting, and bad-origin expected-CRC enforcement passed.
+2: [       OK ] Integrity.SingleBitRepairAndBadOriginDuringEviction (26 ms)
+2: [ RUN      ] Integrity.CrcHistoryPrefersNonresidentThenOldestResident
+2: [       OK ] Integrity.CrcHistoryPrefersNonresidentThenOldestResident (0 ms)
+2: [ RUN      ] Integrity.EvictedHistoryFailedRepairPreservesOriginalChecksum
+2: [       OK ] Integrity.EvictedHistoryFailedRepairPreservesOriginalChecksum (0 ms)
+2: [ RUN      ] Integrity.RepairRestoresOriginalChecksumAfterACompetingMiss
+2: [       OK ] Integrity.RepairRestoresOriginalChecksumAfterACompetingMiss (0 ms)
+2: [----------] 4 tests from Integrity (27 ms total)
+2: 
+2: [----------] 3 tests from ReadBuffers
+2: [ RUN      ] ReadBuffers.PreservesExactOriginErrorsAndRejectsShortOrOversizedBlocks
+2: [       OK ] ReadBuffers.PreservesExactOriginErrorsAndRejectsShortOrOversizedBlocks (0 ms)
+2: [ RUN      ] ReadBuffers.HotCallerBufferUsesNoArrowAllocations
+2: [       OK ] ReadBuffers.HotCallerBufferUsesNoArrowAllocations (1 ms)
+2: [ RUN      ] ReadBuffers.SliceThresholdAndParentLifetime
+2: [       OK ] ReadBuffers.SliceThresholdAndParentLifetime (2 ms)
+2: [----------] 3 tests from ReadBuffers (4 ms total)
+2: 
+2: [----------] 3 tests from Filesystem
+2: [ RUN      ] Filesystem.SubTreeGcsBindsSingleHandleGenerationAndGuardsClosedInit
+2: [       OK ] Filesystem.SubTreeGcsBindsSingleHandleGenerationAndGuardsClosedInit (3 ms)
+2: [ RUN      ] Filesystem.ColdScanReadsExactBytesAndLeavesHotBlock
+2: [       OK ] Filesystem.ColdScanReadsExactBytesAndLeavesHotBlock (0 ms)
+2: [ RUN      ] Filesystem.BytesAndParquetRoundTrip
+2: [       OK ] Filesystem.BytesAndParquetRoundTrip (0 ms)
+2: [----------] 3 tests from Filesystem (4 ms total)
+2: 
+2: [----------] Global test environment tear-down
+2: [==========] 13 tests from 5 test suites ran. (103 ms total)
+2: [  PASSED  ] 13 tests.
+2/2 Test #2: prc_m4_gtest .....................   Passed    0.13 sec
+
+100% tests passed, 0 tests failed out of 2
+
+Total Test time (real) =   0.34 sec
+[exit] ctest --test-dir build/win-x64-release --output-on-failure -V code=0
+[run] scripts/run_m1.ps1 -ProbeOnly
+[run_m1] Stage 1/4: Verifying pinned inputs & wheel unpack...
+[ok] cached pyarrow-26.0.1-cp311-cp311-win_amd64.whl (29034160 bytes, sha256=5f681458e4fb81aefef50d3a8a432fe92f8480a87693616f9d95e95ceac8844c)
+[ok] verified all wheel members (size+CRC32) at third_party\pyarrow-26.0.1-cp311-win_amd64
+[ok] cached yellow_tripdata_2024-01.parquet (49961641 bytes, sha256=c4d59da7bbc8abaeeeb1727947ee93d9891a71acb42854bd80db1571b2030510)
+[run_m1] Stage 2/4: Building native C++20 executables...
+[toolchain] VS2022 BuildTools version=17.14.37314.3 build_type=Release
+[toolchain] WindowsSdkVersion=10.0.26100.0\ VCToolsVersion=14.44.35207 
+用于 x64 的 Microsoft (R) C/C++ 优化编译器 19.44.35227 版
+版权所有(C) Microsoft Corporation。保留所有权利。
+-- Configuring done (0.3s)
+-- Generating done (0.1s)
+-- Build files have been written to: <project>/build/win-x64-release
+ninja: no work to do.
+[ok] Build succeeded in build/win-x64-release
+[run_m1] Stage 3/4: Running standalone footer & threshold probe...
+=== Standalone Arrow/Parquet C++20 Probe ===
+host_msvc_full_ver=194435227 msvc_lang=202002
+arrow_runtime_version=26.0.1 so_version=2600.1.0 arrow_build_compiler=MSVC 19.44.35229.0 build_type=RELEASE
+python_dll_loaded_startup=false inspected_modules_startup=37
+cache_options[Defaults]: hole_size_limit=8192 (0.008 MiB), range_size_limit=33554432 (32.000 MiB), lazy=false, prefetch_limit=0
+cache_options[LazyDefaults]: hole_size_limit=8192 (0.008 MiB), range_size_limit=33554432 (32.000 MiB), lazy=true, prefetch_limit=0
+cache_options[MakeFromNetworkMetrics(ttfb_ms=35,bw_mib_s=128)]: hole_size_limit=4697620 (4.480 MiB), range_size_limit=42278580 (40.320 MiB), lazy=false, prefetch_limit=0
+parquet_file=data/yellow_tripdata_2024-01.parquet file_size_bytes=49961641 footer_size_bytes=6357 num_columns=19 num_row_groups=3 num_rows=2964624 created_by=parquet-cpp-arrow version 14.0.2
+  row_group[0]: rows=1048576 total_compressed_bytes=17611010 total_uncompressed_bytes=28237137
+  row_group[1]: rows=1048576 total_compressed_bytes=17522229 total_uncompressed_bytes=27958692
+  row_group[2]: rows=867472 total_compressed_bytes=14817869 total_uncompressed_bytes=22644463
+  col[0] name=VendorID physical_type=INT32 codec=ZSTD stats_set=false logical_type=None | rg0:[off=4,comp=120829] | rg1:[off=17612404,comp=119346] | rg2:[off=35136032,comp=106920]
+  col[1] name=tpep_pickup_datetime physical_type=INT64 codec=ZSTD stats_set=false logical_type=Timestamp(isAdjustedToUTC=false, timeUnit=microseconds, is_from_converted_type=false, force_set_converted_type=false) | rg0:[off=120893,comp=4478580] | rg1:[off=17731817,comp=4441944] | rg2:[off=35243018,comp=3875233]
+  col[2] name=tpep_dropoff_datetime physical_type=INT64 codec=ZSTD stats_set=false logical_type=Timestamp(isAdjustedToUTC=false, timeUnit=microseconds, is_from_converted_type=false, force_set_converted_type=false) | rg0:[off=4599559,comp=4563191] | rg1:[off=22173849,comp=4519938] | rg2:[off=39118338,comp=3929269]
+  col[3] name=passenger_count physical_type=INT64 codec=ZSTD stats_set=false logical_type=None | rg0:[off=9162839,comp=198323] | rg1:[off=26693876,comp=192227] | rg2:[off=43047695,comp=129341]
+  col[4] name=trip_distance physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=9361236,comp=1441439] | rg1:[off=26886177,comp=1451920] | rg2:[off=43177109,comp=1189588]
+  col[5] name=RatecodeID physical_type=INT64 codec=ZSTD stats_set=false logical_type=None | rg0:[off=10802749,comp=89987] | rg1:[off=28338171,comp=84070] | rg2:[off=44366770,comp=53103]
+  col[6] name=store_and_fwd_flag physical_type=BYTE_ARRAY codec=ZSTD stats_set=false logical_type=String | rg0:[off=10892805,comp=7132] | rg1:[off=28422310,comp=7288] | rg2:[off=44419941,comp=5151]
+  col[7] name=PULocationID physical_type=INT32 codec=ZSTD stats_set=false logical_type=None | rg0:[off=10900013,comp=741555] | rg1:[off=28429674,comp=738159] | rg2:[off=44425167,comp=623715]
+  col[8] name=DOLocationID physical_type=INT32 codec=ZSTD stats_set=false logical_type=None | rg0:[off=11641640,comp=1063364] | rg1:[off=29167905,comp=1061645] | rg2:[off=45048952,comp=861017]
+  col[9] name=payment_type physical_type=INT64 codec=ZSTD stats_set=false logical_type=None | rg0:[off=12705077,comp=143379] | rg1:[off=30229623,comp=131548] | rg2:[off=45910039,comp=106153]
+  col[10] name=fare_amount physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=12848527,comp=1126535] | rg1:[off=30361242,comp=1123240] | rg2:[off=46016262,comp=1041017]
+  col[11] name=extra physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=13975134,comp=302863] | rg1:[off=31484554,comp=278736] | rg2:[off=47057349,comp=216753]
+  col[12] name=mta_tax physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=14278061,comp=43381] | rg1:[off=31763354,comp=40615] | rg2:[off=47274165,comp=29242]
+  col[13] name=tip_amount physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=14321508,comp=1178516] | rg1:[off=31804035,comp=1264050] | rg2:[off=47303472,comp=963083]
+  col[14] name=tolls_amount physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=15500095,comp=151130] | rg1:[off=33068156,comp=140129] | rg2:[off=48266624,comp=102586]
+  col[15] name=improvement_surcharge physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=15651296,comp=26122] | rg1:[off=33208356,comp=24879] | rg2:[off=48369280,comp=17368]
+  col[16] name=total_amount physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=15677498,comp=1746689] | rg1:[off=33233315,comp=1718004] | rg2:[off=48386727,comp=1446215]
+  col[17] name=congestion_surcharge physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=17424260,comp=97882] | rg1:[off=34951392,comp=100409] | rg2:[off=49833014,comp=67373]
+  col[18] name=Airport_fee physical_type=DOUBLE codec=ZSTD stats_set=false logical_type=None | rg0:[off=17522221,comp=90113] | rg1:[off=35051880,comp=84082] | rg2:[off=49900465,comp=54742]
+loaded_module=<system32>/msvcp140.dll
+loaded_module=<system32>/vcruntime140.dll
+loaded_module=<system32>/vcruntime140_1.dll
+loaded_module=third_party/pyarrow-26.0.1-cp311-win_amd64/pyarrow/parquet.dll
+loaded_module=third_party/pyarrow-26.0.1-cp311-win_amd64/pyarrow/arrow.dll
+loaded_module=third_party/pyarrow-26.0.1-cp311-win_amd64/pyarrow.libs/msvcp140-0fa7eb792d3fbcf2233e4ea47e9144b9.dll
+loaded_module=third_party/pyarrow-26.0.1-cp311-win_amd64/pyarrow.libs/msvcp140_atomic_wait-aa4e4b3f35a38f595be5cf8631717b66.dll
+python_dll_loaded_post_footer=false inspected_modules_post_footer=37
+python_dll_loaded=false
+probe_status=OK
+[ok] All M1 artifacts transactionally published under <temp>\m1-probe
+[exit] scripts/run_m1.ps1 -ProbeOnly code=0
+[run] scripts/run_m2.ps1 -TestsOnly
+[run_m2] Stage 1/4: Verifying pinned inputs & wheel unpack...
+[ok] cached pyarrow-26.0.1-cp311-cp311-win_amd64.whl (29034160 bytes, sha256=5f681458e4fb81aefef50d3a8a432fe92f8480a87693616f9d95e95ceac8844c)
+[ok] verified all wheel members (size+CRC32) at third_party\pyarrow-26.0.1-cp311-win_amd64
+[ok] cached yellow_tripdata_2024-01.parquet (49961641 bytes, sha256=c4d59da7bbc8abaeeeb1727947ee93d9891a71acb42854bd80db1571b2030510)
+[ok] setup_m1_inputs finished in 0.8s (exit_code=0)
+[run_m2] Stage 2/4: Building native C++20 executables...
+[toolchain] VS2022 BuildTools version=17.14.37314.3 build_type=Release
+[toolchain] WindowsSdkVersion=10.0.26100.0\ VCToolsVersion=14.44.35207 
+用于 x64 的 Microsoft (R) C/C++ 优化编译器 19.44.35227 版
+版权所有(C) Microsoft Corporation。保留所有权利。
+-- Configuring done (0.3s)
+-- Generating done (0.1s)
+-- Build files have been written to: <project>/build/win-x64-release
+ninja: no work to do.
+[ok] Build succeeded in build/win-x64-release
+[ok] build_msvc_release finished in 3.9s (exit_code=0)
+[run_m2] Stage 3/4: Running M2 fault-injection & invariant unit tests...
+=== Running M2 Versioned Block Cache Fault-Injection & Invariant Tests ===
+[INFO] cpu_sse42=true
+[INFO] arrow_memory_pool=mimalloc
+[RUN] Test1...
+[PASS] Fault Injection #1: Overlapping concurrent singleflight (each block fetched 1x, wait_hits=23) + deterministic short-read & mid-publish exception recovery.
+[RUN] Test2...
+[PASS] Fault Injection #2: Mid-query version swap, immutable version identity, collision-free keys, and Reader Close() isolation verified.
+[RUN] Test3...
+[PASS] Fault Injection #3: Single-bit CRC32C corruption, 8-thread deterministic repair waiting, and bad-origin expected-CRC enforcement passed.
+[RUN] Test4...
+[PASS] Invariant #4: Edge capacities, S3-FIFO Main cap & scan resistance (9/9 vs 0/9), and pinned/foreign-inflight hole-coalescing boundaries passed.
+ALL M2 UNIT & FAULT-INJECTION TESTS PASSED.
+[ok] prc_m2_tests finished in 0.4s (exit_code=0)
+[run_m2] TestsOnly completed cleanly.
+[exit] scripts/run_m2.ps1 -TestsOnly code=0

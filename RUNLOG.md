@@ -166,3 +166,39 @@
 
 - **纯内存与指令吞吐（`64 × 1 MiB` 预分配块，`N=9`）**：`memcpy` 中位数 `8.93 ms`（**`7.00 GiB/s`**），硬件 `crc32c_sse42` 中位数 `6.16 ms`（**`10.15 GiB/s`**）。热 `Q2` 在 `Defaults()` 下每轮触发 `31` 次驻留块命中（部分块被多个列区间重复命中，累计校验约 `30.37 MiB`、切片拷贝 `5.13 MiB`），按微基准吞吐做单核串行折算约 **`3.6 ms`**。
 - **预热宿主页缓存后的零注入整表查询（`kZeroInjection`，`N=15`）**：先全量顺序读一遍两份 Parquet 文件预热操作系统页缓存，再测整条多线程查询墙钟：`Q2` 无缓存直读 `16.63 ms` vs 块缓存热命中 `17.49 ms`（LRU）/ `17.35 ms`（S3-FIFO），墙钟仅差 `0.72–0.86 ms`；`Q1` 冷读无缓存 `86.72 ms` vs 块缓存冷填充 `92.61 ms`（慢 `5.89 ms`），说明数据已在宿主页缓存中时无需再垫一层应用态 `1 MiB` 块缓存。
+
+---
+
+## RUN-007 | 2026-12-07 | M4 组件化与 Linux、GCS 复验
+
+- 缓存、文件系统和 GCS 适配器分别公开组件头，`VersionedBlockCache` 通过 `pImpl` 隐藏内部容器，测试与模拟器拆入独立 `prc_test_support` 目标，查询统计、footer 阶段和 GCS 打开计时保留在 `src/`。嵌套 `SubTreeFileSystem` 先识别底层 GCS，再由原包装层打开路径。对象键取自同一打开句柄的桶和对象名。首次 `closed()` 报告失败时，后续初始化仍由互斥锁保护。成功后两个 `ReadAt` 重载可并行。[GCS 适配器](src/arrow_file_origin.hpp#L71-L185)
+- 16 MiB 预算、1 MiB 块默认保留 512 项历史 CRC。待修历史项保留到校验成功。历史全是待修项时，坏块槽位继续计入驻留预算。修复所需节点和容量先于坏块摘除准备好。`expected_crc_evictions` 只计实际擦除。[坏块修复回归](src/m4_cache_test.cpp#L134-L195)
+- 缓存读先完成回源和校验，再写调用方缓冲区。缓存与绕过路径均要求成功回包长度恰好等于 `min(length, avail)`（仅在触及 EOF 且允许短读时按 EOF 截断）。canary 检查覆盖负值、非 EOF 短读、越界和多块读取失败。可选单块切片的父块只读。冷扫绕过用例请求 64 B，回源也读取 64 B。[读取回归](src/m4_cache_test.cpp#L239-L360) · [绕过测试](src/m4_cache_test.cpp#L731-L758)
+
+### Linux 双 Sanitizer
+
+`us-central1-a` 上的 Ubuntu 24.04 x86_64，Clang 18.1.3、CMake 3.28.3、`nofile=65536`。每套从空目录编译，13 条编译命令包含对应 Sanitizer，覆盖项目源码、测试、GCS verifier 及源码构建的 GoogleTest 1.15.2。wheel 的 `libarrow.so.2600` 与 `libparquet.so.2600` 为预编译动态库。两套均使用 Arrow `system` 内存池。ASan 开启泄漏检测，TSan 无抑制规则。所列测试未报告内存错误、泄漏或数据竞争。[ASan+UBSan 日志](results/m4/m4_linux_asan_ubsan.txt#L149) · [TSan 日志](results/m4/m4_linux_tsan.txt#L149) · [验证脚本](scripts/run_m4_linux.sh#L55)
+
+| 构建 | M2 四组用例 | M4 的 13 项 GoogleTest | CTest 总用时 |
+|---|---:|---:|---:|
+| ASan+UBSan | 0.83 s | 0.27 s | 2/2，1.12 s |
+| TSan | 4.12 s | 1.52 s | 2/2，5.65 s |
+
+### 同区 GCS 覆盖
+
+VM 位于 `us-central1-a`，桶元数据显示 `location=us-central1` 和 `versioning=None`。Release verifier 使用经 stdin 注入内存的一小时单桶令牌。每代是 4 MiB，同名覆盖前只缓存版本 A 的第 0 块。从同一打开句柄读取桶、对象名、`generation` 和长度。
+
+| 版本 | Generation | 写入 | 打开总耗时 | OpenInputFile | ReadMetadata | GetSize |
+|---|---|---:|---:|---:|---:|---:|
+| A | `1796628664363103` | 214.370 ms | 132.640 ms | 132.425 ms | 0.037 ms | 0.000 ms |
+| B | `1796628664833723` | 221.166 ms | 27.907 ms | 27.852 ms | 0.013 ms | 0.000 ms |
+
+- A 的首块预热耗时 122.678 ms。覆盖后，旧句柄的热块仍匹配 A（0.312 ms），未缓存的 3 MiB 返回 `IOError/ENOENT`（27.927 ms）。新句柄读取完整 4 MiB 并逐字节匹配 B（187.105 ms）。本次样本覆盖旧代已不可读的分支。[字节核对](results/m4/m4_gcs_generation_race.txt#L8-L18)
+- verifier 退出码为 0。删除返回 HTTP 204，复查当前对象返回 HTTP 404，可读版本为 0。清理与复查耗时 200.466 ms。[清理复查](results/m4/m4_gcs_generation_race.txt#L19-L21)
+- Arrow 26.0.1 的首个 `ReadAt` 会经 `closed()` 尝试初始化顺序流。本次记录客户端墙钟时间。HTTP 请求次数未经测量。[Arrow 26.0.1 源码](https://github.com/apache/arrow/blob/apache-arrow-26.0.1/cpp/src/arrow/filesystem/gcsfs.cc#L264-L327)
+
+### Windows 与公开导出
+
+MSVC Release 构建通过。CTest `2/2` 用时 0.34 s，包含 M2 四组用例和 M4 的 13 项 GoogleTest。M1 `-ProbeOnly` 和 M2 `-TestsOnly` 通过。[Windows 日志](results/m4/m4_windows_regression.txt#L157)
+
+平铺导出的 58 个文件与四阶段提交的 HEAD 逐字节一致。四个阶段分别在空目录构建。M1 probe、M2 和 M3 的独立测试以及 M4 CTest 均通过。四个提交的作者、提交者和完整补丁通过脱敏扫描。[导出脚本](scripts/export_public_repo.ps1#L93)

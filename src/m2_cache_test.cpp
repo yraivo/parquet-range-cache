@@ -25,6 +25,7 @@
 #include "parquet/file_reader.h"
 #include "parquet/properties.h"
 
+namespace prc::test {
 namespace {
 
 void RequireTrue(bool cond, const std::string& msg) {
@@ -39,12 +40,12 @@ void WaitUntilActiveWaiters(const prc::VersionedBlockCache& cache,
   const auto deadline =
       std::chrono::steady_clock::now() +
       std::chrono::milliseconds(static_cast<int64_t>(timeout_ms));
-  while (cache.ActiveInflightWaitersForTesting() < expected_min) {
+  while (prc::BlockCacheTestAccess::ActiveInflightWaitersForTesting(cache) < expected_min) {
     if (std::chrono::steady_clock::now() >= deadline) {
       throw std::runtime_error(
           "Timed out waiting for ActiveInflightWaitersForTesting() >= " +
           std::to_string(expected_min) + " (got " +
-          std::to_string(cache.ActiveInflightWaitersForTesting()) + ")");
+          std::to_string(prc::BlockCacheTestAccess::ActiveInflightWaitersForTesting(cache)) + ")");
     }
     std::this_thread::sleep_for(std::chrono::microseconds(250));
   }
@@ -142,6 +143,8 @@ int64_t SumValColumnFromReader(parquet::arrow::FileReader& reader,
   return sum_val;
 }
 
+}  // namespace
+
 // Fault Injection #1: Overlapping non-identical concurrent singleflight, short-read failure,
 // and mid-publish exception cleanup (verifies waiters never hang).
 void Test1_OverlappingSingleflightAndErrorRecovery() {
@@ -203,10 +206,11 @@ void Test1_OverlappingSingleflightAndErrorRecovery() {
 
   stats[0] = std::make_shared<prc::QueryStatsTracker>();
   workers.emplace_back([&, idx = size_t{0}]() {
-    prc::CachedRandomAccessFile f(origin, cache, stats[idx], arrow::io::default_io_context());
-    f.EnterDataPhase();
-    results[idx] = f.ReadAt(tasks[idx].offset, tasks[idx].length, /*allow_short_read=*/false)
-                       .ValueOrDie();
+    auto f = prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(
+        origin, cache, stats[idx], arrow::io::default_io_context());
+    prc::BlockCacheTestAccess::EnterDataPhase(*f);
+    results[idx] = f->ReadAt(tasks[idx].offset, tasks[idx].length, /*allow_short_read=*/false)
+                        .ValueOrDie();
   });
 
   first_fetch_entered.wait();
@@ -215,11 +219,12 @@ void Test1_OverlappingSingleflightAndErrorRecovery() {
   for (size_t i = 1; i < tasks.size(); ++i) {
     stats[i] = std::make_shared<prc::QueryStatsTracker>();
     workers.emplace_back([&, idx = i]() {
-      prc::CachedRandomAccessFile f(origin, cache, stats[idx], arrow::io::default_io_context());
-      f.EnterDataPhase();
+      auto f = prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(
+          origin, cache, stats[idx], arrow::io::default_io_context());
+      prc::BlockCacheTestAccess::EnterDataPhase(*f);
       start_followers.arrive_and_wait();
-      results[idx] = f.ReadAt(tasks[idx].offset, tasks[idx].length, /*allow_short_read=*/false)
-                         .ValueOrDie();
+      results[idx] = f->ReadAt(tasks[idx].offset, tasks[idx].length, /*allow_short_read=*/false)
+                          .ValueOrDie();
     });
   }
   start_followers.arrive_and_wait();
@@ -269,9 +274,9 @@ void Test1_OverlappingSingleflightAndErrorRecovery() {
   auto leader_stats = std::make_shared<prc::QueryStatsTracker>();
   arrow::Status leader_st;
   std::thread leader([&]() {
-    prc::CachedRandomAccessFile f(
+    auto f = prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(
         origin, err_cache, leader_stats, arrow::io::default_io_context());
-    leader_st = f.ReadAt(0, 2 * kBlock, /*allow_short_read=*/false).status();
+    leader_st = f->ReadAt(0, 2 * kBlock, /*allow_short_read=*/false).status();
   });
   err_entered.wait();
 
@@ -281,9 +286,9 @@ void Test1_OverlappingSingleflightAndErrorRecovery() {
   for (int w = 0; w < 3; ++w) {
     follower_stats[w] = std::make_shared<prc::QueryStatsTracker>();
     err_waiters.emplace_back([&, w]() {
-      prc::CachedRandomAccessFile f(
+      auto f = prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(
           origin, err_cache, follower_stats[w], arrow::io::default_io_context());
-      follower_sts[w] = f.ReadAt(w * (kBlock / 2), kBlock, /*allow_short_read=*/false).status();
+      follower_sts[w] = f->ReadAt(w * (kBlock / 2), kBlock, /*allow_short_read=*/false).status();
     });
   }
   // Deterministically confirm all 3 followers are blocked on singleflight BEFORE releasing error!
@@ -313,7 +318,7 @@ void Test1_OverlappingSingleflightAndErrorRecovery() {
   // Retry after clearing error hook -> succeeds byte-for-byte.
   origin->ClearReadHook();
   origin->ResetCountersForTesting();
-  prc::CachedRandomAccessFile retry_f(origin, err_cache, nullptr, arrow::io::default_io_context());
+  prc::CachedRandomAccessFile retry_f(origin, err_cache, arrow::io::default_io_context());
   auto retry_buf = retry_f.ReadAt(0, 2 * kBlock, /*allow_short_read=*/false).ValueOrDie();
   VerifySliceMatchesOracle(*retry_buf, *oracle, 0, 2 * kBlock, "T1_retry_after_error");
 
@@ -330,7 +335,7 @@ void Test1_OverlappingSingleflightAndErrorRecovery() {
     std::memcpy(out->mutable_data(), oracle->data() + offset, static_cast<size_t>(length));
     return out;
   });
-  exc_cache->SetBeforePublishHookForTesting([](size_t claim_idx) {
+  prc::BlockCacheTestAccess::SetBeforePublishHookForTesting(*exc_cache, [](size_t claim_idx) {
     if (claim_idx == 1) {
       throw std::runtime_error("injected mid-publish exception on block 1");
     }
@@ -338,7 +343,7 @@ void Test1_OverlappingSingleflightAndErrorRecovery() {
 
   bool leader_caught_exception = false;
   std::thread exc_leader([&]() {
-    prc::CachedRandomAccessFile f(origin, exc_cache, nullptr, arrow::io::default_io_context());
+    prc::CachedRandomAccessFile f(origin, exc_cache, arrow::io::default_io_context());
     try {
       (void)f.ReadAt(0, 2 * kBlock, /*allow_short_read=*/false);
     } catch (const std::runtime_error&) {
@@ -349,7 +354,7 @@ void Test1_OverlappingSingleflightAndErrorRecovery() {
 
   arrow::Status block1_waiter_st;
   std::thread block1_waiter([&]() {
-    prc::CachedRandomAccessFile f(origin, exc_cache, nullptr, arrow::io::default_io_context());
+    prc::CachedRandomAccessFile f(origin, exc_cache, arrow::io::default_io_context());
     block1_waiter_st = f.ReadAt(kBlock, kBlock, /*allow_short_read=*/false).status();
   });
   WaitUntilActiveWaiters(*exc_cache, 1);
@@ -362,9 +367,9 @@ void Test1_OverlappingSingleflightAndErrorRecovery() {
               "Follower on block 1 must wake with IOError when leader throws mid-publish");
   RequireTrue(exc_cache->SnapshotStats().inflight_entries == 0,
               "ClaimGuard must clear all remaining inflight entries on exception");
-  exc_cache->SetBeforePublishHookForTesting(nullptr);
+  prc::BlockCacheTestAccess::SetBeforePublishHookForTesting(*exc_cache, nullptr);
   origin->ClearReadHook();
-  auto post_exc = exc_cache->ReadRange(origin, 0, 2 * kBlock, false, false, nullptr).ValueOrDie();
+  auto post_exc = exc_cache->ReadRange(origin, 0, 2 * kBlock, false).ValueOrDie();
   VerifySliceMatchesOracle(*post_exc, *oracle, 0, 2 * kBlock, "T1_post_exception_recovery");
 
   std::cout << "[PASS] Fault Injection #1: Overlapping concurrent singleflight (each block fetched 1x, "
@@ -421,13 +426,13 @@ void Test2_MidQueryObjectVersionSwapIsolation() {
   auto q1_origin = store.OpenCurrent("lake", "trips.parquet").ValueOrDie();
   RequireTrue(q1_origin->immutable_version() == "gen_v1", "Q1 must bind gen_v1");
 
-  auto q1_file = std::make_shared<prc::CachedRandomAccessFile>(
+  auto q1_file = prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(
       q1_origin, shared_cache, q1_stats, arrow::io::default_io_context());
   auto q1_raw = parquet::ParquetFileReader::Open(q1_file);
   auto q1_reader = parquet::arrow::FileReader::Make(
                        arrow::default_memory_pool(), std::move(q1_raw))
                        .ValueOrDie();
-  q1_file->EnterDataPhase();
+  prc::BlockCacheTestAccess::EnterDataPhase(*q1_file);
 
   RequireTrue(!shared_cache->ContainsBlock({"lake", "trips.parquet", "gen_v1", 0}),
               "gen_v1 block 0 must still be cold before v2 publish");
@@ -438,7 +443,7 @@ void Test2_MidQueryObjectVersionSwapIsolation() {
   auto q2_origin = store.OpenCurrent("lake", "trips.parquet").ValueOrDie();
   RequireTrue(q2_origin->immutable_version() == "gen_v2", "Q2 must bind gen_v2");
 
-  auto q2_file = std::make_shared<prc::CachedRandomAccessFile>(
+  auto q2_file = prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(
       q2_origin, shared_cache, q2_stats, arrow::io::default_io_context());
   auto q2_raw = parquet::ParquetFileReader::Open(q2_file);
   parquet::ArrowReaderProperties props(true);
@@ -447,7 +452,7 @@ void Test2_MidQueryObjectVersionSwapIsolation() {
   auto q2_reader = parquet::arrow::FileReader::Make(
                        arrow::default_memory_pool(), std::move(q2_raw), props)
                        .ValueOrDie();
-  q2_file->EnterDataPhase();
+  prc::BlockCacheTestAccess::EnterDataPhase(*q2_file);
 
   int64_t q2_rows = 0;
   const int64_t q2_sum = SumValColumnFromReader(*q2_reader, {0, 1, 2, 3, 4, 5}, &q2_rows);
@@ -475,14 +480,10 @@ void Test2_MidQueryObjectVersionSwapIsolation() {
   VerifySliceMatchesOracle(*full_v2, *pq_v2, 0, pq_v2->size(), "T2_full_v2_bytes");
 
   // Step 4: Verify per-Reader Close() only closes that Reader, not sibling Readers on same handle.
-  prc::CachedRandomAccessFile sib_c1(
-      q1_origin, shared_cache, nullptr, arrow::io::default_io_context());
-  prc::CachedRandomAccessFile sib_c2(
-      q1_origin, shared_cache, nullptr, arrow::io::default_io_context());
-  prc::DirectVersionedRandomAccessFile sib_d1(
-      q1_origin, nullptr, arrow::io::default_io_context());
-  prc::DirectVersionedRandomAccessFile sib_d2(
-      q1_origin, nullptr, arrow::io::default_io_context());
+  prc::CachedRandomAccessFile sib_c1(q1_origin, shared_cache, arrow::io::default_io_context());
+  prc::CachedRandomAccessFile sib_c2(q1_origin, shared_cache, arrow::io::default_io_context());
+  prc::DirectVersionedRandomAccessFile sib_d1(q1_origin, arrow::io::default_io_context());
+  prc::DirectVersionedRandomAccessFile sib_d2(q1_origin, arrow::io::default_io_context());
   RequireTrue(sib_c1.Close().ok() && sib_d1.Close().ok(), "Close() must succeed");
   RequireTrue(sib_c1.ReadAt(0, 64, false).status().IsInvalid() &&
                   sib_c1.GetSize().status().IsInvalid() &&
@@ -497,12 +498,12 @@ void Test2_MidQueryObjectVersionSwapIsolation() {
   // Step 5: Deleted generation returns explicit KeyError and records failed GET.
   auto exp_stats = std::make_shared<prc::QueryStatsTracker>();
   h_v1->SetMissingGenerationError(true);
-  prc::CachedRandomAccessFile expired_f(
+  auto expired_f = prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(
       h_v1,
       std::make_shared<prc::VersionedBlockCache>(cfg),
       exp_stats,
       arrow::io::default_io_context());
-  auto exp_res = expired_f.ReadAt(0, 1024, /*allow_short_read=*/false);
+  auto exp_res = expired_f->ReadAt(0, 1024, /*allow_short_read=*/false);
   RequireTrue(!exp_res.ok() && exp_res.status().IsKeyError() &&
                   exp_stats->Snapshot().remote_failed_gets == 1,
               "Deleted generation must fail explicitly with KeyError and record failed GET");
@@ -545,7 +546,7 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
 
   auto v1_open = store.OpenCurrent("ns3", "data.bin").ValueOrDie();
   {
-    prc::CachedRandomAccessFile warm_f(v1_open, cache, nullptr, arrow::io::default_io_context());
+    prc::CachedRandomAccessFile warm_f(v1_open, cache, arrow::io::default_io_context());
     auto warm_buf = warm_f.ReadAt(0, kV1Size, /*allow_short_read=*/false).ValueOrDie();
     VerifySliceMatchesOracle(*warm_buf, *oracle_v1, 0, kV1Size, "T3_warm_v1");
   }
@@ -554,9 +555,9 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
 
   // Part 3A: Flip 1 bit in full block #1 and 1 bit in short tail block #3, and hold repair fetch
   // until follower threads deterministically enqueue on the repair InflightEntry!
-  RequireTrue(cache->CorruptBlockForTesting({"ns3", "data.bin", "v1", kBlock}, 12345, 0x01U),
+  RequireTrue(prc::BlockCacheTestAccess::CorruptBlockForTesting(*cache, {"ns3", "data.bin", "v1", kBlock}, 12345, 0x01U),
               "Failed to inject 1-bit flip in block 1");
-  RequireTrue(cache->CorruptBlockForTesting({"ns3", "data.bin", "v1", 3 * kBlock}, 7776, 0x80U),
+  RequireTrue(prc::BlockCacheTestAccess::CorruptBlockForTesting(*cache, {"ns3", "data.bin", "v1", 3 * kBlock}, 7776, 0x80U),
               "Failed to inject 1-bit flip in short tail block 3");
 
   std::atomic<bool> hold_first_repair{true};
@@ -581,20 +582,22 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
   // Thread 0 starts repair on block #1 and pauses at repair_entered.
   qstats[0] = std::make_shared<prc::QueryStatsTracker>();
   threads.emplace_back([&]() {
-    prc::CachedRandomAccessFile f(v1_open, cache, qstats[0], arrow::io::default_io_context());
-    f.EnterDataPhase();
+    auto f = prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(
+        v1_open, cache, qstats[0], arrow::io::default_io_context());
+    prc::BlockCacheTestAccess::EnterDataPhase(*f);
     const int64_t off = kBlock + 256;  // partial slice inside block #1!
-    outs[0] = f.ReadAt(off, kV1Size - off, /*allow_short_read=*/false).ValueOrDie();
+    outs[0] = f->ReadAt(off, kV1Size - off, /*allow_short_read=*/false).ValueOrDie();
   });
   repair_entered.wait();
 
   for (int t = 1; t < kThreads; ++t) {
     qstats[t] = std::make_shared<prc::QueryStatsTracker>();
     threads.emplace_back([&, t]() {
-      prc::CachedRandomAccessFile f(v1_open, cache, qstats[t], arrow::io::default_io_context());
-      f.EnterDataPhase();
+      auto f = prc::BlockCacheTestAccess::MakeInstrumentedCachedFile(
+          v1_open, cache, qstats[t], arrow::io::default_io_context());
+      prc::BlockCacheTestAccess::EnterDataPhase(*f);
       const int64_t off = (t % 2 == 0) ? (kBlock - 512) : (kBlock + 256);
-      outs[t] = f.ReadAt(off, kV1Size - off, /*allow_short_read=*/false).ValueOrDie();
+      outs[t] = f->ReadAt(off, kV1Size - off, /*allow_short_read=*/false).ValueOrDie();
     });
   }
   // Confirm all 7 follower threads are actively waiting on block #1 repair singleflight!
@@ -634,7 +637,7 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
 
   // Part 3B: Origin returning same-length corrupted bytes MUST fail expected immutable CRC32C
   // on BOTH RepairCorruptedBlock AND subsequent normal ReadRange cache-miss retries!
-  RequireTrue(cache->CorruptBlockForTesting({"ns3", "data.bin", "v1", 0}, 77, 0x04U),
+  RequireTrue(prc::BlockCacheTestAccess::CorruptBlockForTesting(*cache, {"ns3", "data.bin", "v1", 0}, 77, 0x04U),
               "Inject corruption in block 0");
   h_v1->SetReadHook([&](int64_t offset, int64_t length)
                         -> arrow::Result<std::shared_ptr<arrow::Buffer>> {
@@ -645,8 +648,7 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
     return bad_origin;
   });
 
-  prc::CachedRandomAccessFile bad_rep_f(
-      v1_open, cache, nullptr, arrow::io::default_io_context());
+  prc::CachedRandomAccessFile bad_rep_f(v1_open, cache, arrow::io::default_io_context());
   auto bad_rep_st = bad_rep_f.ReadAt(0, kBlock, /*allow_short_read=*/false).status();
   RequireTrue(bad_rep_st.IsIOError(),
               "Repair must reject same-length origin response whose CRC32C != expected_crc");
@@ -669,9 +671,10 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
   // another thread holding the old bad_entry enters RepairCorruptedBlock — atomic check+insert
   // under mutex_ rejects the bad block for BOTH the normal miss and the repair waiter!
   prc::BlockCacheConfig race_cfg{kBlock, 2 * kBlock, prc::EvictionPolicy::kLru, false};
+  race_cfg.max_expected_crc_entries = 1;
   auto race_cache = std::make_shared<prc::VersionedBlockCache>(race_cfg);
-  (void)race_cache->ReadRange(v1_open, 0, kBlock, false, false, nullptr).ValueOrDie();
-  RequireTrue(race_cache->CorruptBlockForTesting({"ns3", "data.bin", "v1", 0}, 11, 0x08U),
+  (void)race_cache->ReadRange(v1_open, 0, kBlock, false).ValueOrDie();
+  RequireTrue(prc::BlockCacheTestAccess::CorruptBlockForTesting(*race_cache, {"ns3", "data.bin", "v1", 0}, 11, 0x08U),
               "Corrupt block 0 in race_cache");
 
   std::latch trep_classified(1);
@@ -698,7 +701,7 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
     return out;
   });
 
-  race_cache->SetBeforePublishHookForTesting([&](size_t) {
+  prc::BlockCacheTestAccess::SetBeforePublishHookForTesting(*race_cache, [&](size_t) {
     if (gate_tmiss_publish.exchange(false, std::memory_order_acq_rel)) {
       tmiss_before_publish.count_down();
       allow_tmiss_publish.wait();
@@ -708,21 +711,23 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
   arrow::Status t_rep_st;
   std::thread t_rep([&]() {
     // Step 1 hits corrupted block 0 & claims block 1; pauses inside ReadHook(offset == kBlock).
-    t_rep_st = race_cache->ReadRange(v1_open, 0, 2 * kBlock, false, false, nullptr).status();
+    t_rep_st = race_cache->ReadRange(v1_open, 0, 2 * kBlock, false).status();
   });
   trep_classified.wait();
 
   // Evict corrupted block 0 from the 2-block LRU by reading blocks 2 and 3.
-  (void)race_cache->ReadRange(v1_open, 2 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
-  (void)race_cache->ReadRange(v1_open, 3 * kBlock, 7777, false, false, nullptr).ValueOrDie();
+  (void)race_cache->ReadRange(v1_open, 2 * kBlock, kBlock, false).ValueOrDie();
+  (void)race_cache->ReadRange(v1_open, 3 * kBlock, 7777, false).ValueOrDie();
   RequireTrue(!race_cache->ContainsBlock({"ns3", "data.bin", "v1", 0}),
               "Corrupted block 0 must be evicted before normal miss starts");
+  RequireTrue(!prc::BlockCacheTestAccess::HasExpectedCrc(*race_cache, {"ns3", "data.bin", "v1", 0}),
+              "CRC history for block 0 must be evicted before the repair joins");
 
   // Launch normal miss on block 0; pause it right before CompleteInflightAndInsert!
   gate_tmiss_publish.store(true, std::memory_order_release);
   arrow::Status t_miss_st;
   std::thread t_miss([&]() {
-    t_miss_st = race_cache->ReadRange(v1_open, 0, kBlock, false, false, nullptr).status();
+    t_miss_st = race_cache->ReadRange(v1_open, 0, kBlock, false).status();
   });
   tmiss_before_publish.wait();
 
@@ -735,7 +740,7 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
   allow_tmiss_publish.count_down();
   t_rep.join();
   t_miss.join();
-  race_cache->SetBeforePublishHookForTesting(nullptr);
+  prc::BlockCacheTestAccess::SetBeforePublishHookForTesting(*race_cache, nullptr);
   h_v1->ClearReadHook();
 
   RequireTrue(t_rep_st.IsIOError() && t_miss_st.IsIOError(),
@@ -743,7 +748,7 @@ void Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair() {
   RequireTrue(!race_cache->ContainsBlock({"ns3", "data.bin", "v1", 0}),
               "Bad block 0 must NOT be admitted into cache");
   auto post_race_clean =
-      race_cache->ReadRange(v1_open, 0, kBlock, false, false, nullptr).ValueOrDie();
+      race_cache->ReadRange(v1_open, 0, kBlock, false).ValueOrDie();
   VerifySliceMatchesOracle(*post_race_clean, *oracle_v1, 0, kBlock, "T3_post_race_clean");
 
   std::cout << "[PASS] Fault Injection #3: Single-bit CRC32C corruption, 8-thread deterministic "
@@ -764,7 +769,7 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
          {int64_t{0}, kBlock / 2, kBlock, kBlock + kBlock / 2, 2 * kBlock}) {
       prc::BlockCacheConfig ecfg{kBlock, cap, pol, false};
       prc::VersionedBlockCache ec(ecfg);
-      auto r = ec.ReadRange(edge_origin, 0, edge_data->size(), false, false, nullptr).ValueOrDie();
+      auto r = ec.ReadRange(edge_origin, 0, edge_data->size(), false).ValueOrDie();
       VerifySliceMatchesOracle(*r, *edge_data, 0, edge_data->size(), "T4_edge_cap");
       RequireTrue(ec.SnapshotStats().used_bytes <= cap,
                   "Used bytes exceeded cap=" + std::to_string(cap));
@@ -779,7 +784,7 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
                     huge_snap.max_ghost_entries == 1,
                 "Huge block_size (2^62) must take small-capacity branch without overflow");
     auto hr =
-        huge_cache.ReadRange(edge_origin, 0, edge_data->size(), false, false, nullptr).ValueOrDie();
+        huge_cache.ReadRange(edge_origin, 0, edge_data->size(), false).ValueOrDie();
     VerifySliceMatchesOracle(*hr, *edge_data, 0, edge_data->size(), "T4_huge_block_size");
   }
 
@@ -804,24 +809,24 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
 
     // Warm blocks 1, 2, 3 to freq=2 in Small (192 KiB), plus block 0 once (freq=0 -> 256 KiB).
     for (int pass = 0; pass < 3; ++pass) {
-      (void)gc.ReadRange(scan_origin, 1 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
-      (void)gc.ReadRange(scan_origin, 2 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
-      (void)gc.ReadRange(scan_origin, 3 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+      (void)gc.ReadRange(scan_origin, 1 * kBlock, kBlock, false).ValueOrDie();
+      (void)gc.ReadRange(scan_origin, 2 * kBlock, kBlock, false).ValueOrDie();
+      (void)gc.ReadRange(scan_origin, 3 * kBlock, kBlock, false).ValueOrDie();
     }
-    (void)gc.ReadRange(scan_origin, 0, kBlock, false, false, nullptr).ValueOrDie();
+    (void)gc.ReadRange(scan_origin, 0, kBlock, false).ValueOrDie();
 
     // Read block 4 once: promotes 1, 2, 3 -> Main (192 KiB) and evicts 0 -> Ghost; Small = [4].
-    (void)gc.ReadRange(scan_origin, 4 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+    (void)gc.ReadRange(scan_origin, 4 * kBlock, kBlock, false).ValueOrDie();
     // Hit 1, 2, 3 in Main so ALL 3 Main entries have freq = 1 (> 0)!
-    (void)gc.ReadRange(scan_origin, 1 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
-    (void)gc.ReadRange(scan_origin, 2 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
-    (void)gc.ReadRange(scan_origin, 3 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+    (void)gc.ReadRange(scan_origin, 1 * kBlock, kBlock, false).ValueOrDie();
+    (void)gc.ReadRange(scan_origin, 2 * kBlock, kBlock, false).ValueOrDie();
+    (void)gc.ReadRange(scan_origin, 3 * kBlock, kBlock, false).ValueOrDie();
 
     // Evict block 4 from Small via corruption + missing-gen error so Small=0 B, Main=192 KiB, Ghost=[0]!
-    RequireTrue(gc.CorruptBlockForTesting({"ns4", "scan", "v1", 4 * kBlock}, 0, 0x01U),
+    RequireTrue(prc::BlockCacheTestAccess::CorruptBlockForTesting(gc, {"ns4", "scan", "v1", 4 * kBlock}, 0, 0x01U),
                 "Corrupt Small block 4");
     scan_origin->SetMissingGenerationError(true);
-    RequireTrue(!gc.ReadRange(scan_origin, 4 * kBlock, kBlock, false, false, nullptr).ok(),
+    RequireTrue(!gc.ReadRange(scan_origin, 4 * kBlock, kBlock, false).ok(),
                 "Evict corrupted Small block 4");
     scan_origin->SetMissingGenerationError(false);
 
@@ -835,29 +840,29 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
     RequireTrue(pre_g.small_blocks == 0 && pre_g.main_blocks == 3 && pre_g.ghost_entries == 1 &&
                     pre_g.used_bytes == 3 * kBlock,
                 "Precondition counts for Ghost->Main post-insert rotation failed");
-    RequireTrue(gc.DebugQueueOrderForTesting("main") == std::vector<prc::BlockKey>{kB1, kB2, kB3} &&
-                    gc.DebugQueueOrderForTesting("ghost") == std::vector<prc::BlockKey>{kB0},
+    RequireTrue(prc::BlockCacheTestAccess::DebugQueueOrderForTesting(gc, "main") == std::vector<prc::BlockKey>{kB1, kB2, kB3} &&
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(gc, "ghost") == std::vector<prc::BlockKey>{kB0},
                 "Precondition queue order for Ghost->Main failed");
     for (const auto& mk : {kB1, kB2, kB3}) {
-      RequireTrue(gc.DebugInspectBlockForTesting(mk, &in_s, &in_m, &in_gh, &fq) &&
+      RequireTrue(prc::BlockCacheTestAccess::DebugInspectBlockForTesting(gc, mk, &in_s, &in_m, &in_gh, &fq) &&
                       in_m && fq == 1,
                   "All 3 Main blocks must have freq=1 before Ghost hit");
     }
 
     // Re-read block 0: hits Ghost -> inserts into Main (256 KiB <= max_bytes, > 192 KiB M_cap!),
     // rotates [1,2,3] (freq 1->0), and evicts block 0 itself via entry->queue_it!
-    auto g_hit = gc.ReadRange(scan_origin, 0, kBlock, false, false, nullptr).ValueOrDie();
+    auto g_hit = gc.ReadRange(scan_origin, 0, kBlock, false).ValueOrDie();
     VerifySliceMatchesOracle(*g_hit, *scan_data, 0, kBlock, "T4_ghost_to_main_freq_rotate");
     const auto post_g = gc.SnapshotStats();
     RequireTrue(post_g.ghost_entries == 0 && post_g.main_bytes == 3 * kBlock &&
                     post_g.used_bytes == 3 * kBlock &&
                     !gc.ContainsBlock(kB0) &&
-                    !gc.DebugInspectBlockForTesting(kB0, nullptr, nullptr, nullptr, nullptr) &&
-                    gc.DebugQueueOrderForTesting("main") ==
+                    !prc::BlockCacheTestAccess::DebugInspectBlockForTesting(gc, kB0, nullptr, nullptr, nullptr, nullptr) &&
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(gc, "main") ==
                         std::vector<prc::BlockKey>{kB1, kB2, kB3},
                 "Ghost -> Main rotation must keep [B1,B2,B3] and evict newly inserted B0!");
     for (const auto& mk : {kB1, kB2, kB3}) {
-      RequireTrue(gc.DebugInspectBlockForTesting(mk, &in_s, &in_m, &in_gh, &fq) &&
+      RequireTrue(prc::BlockCacheTestAccess::DebugInspectBlockForTesting(gc, mk, &in_s, &in_m, &in_gh, &fq) &&
                       in_m && fq == 0,
                   "Rotated Main blocks [B1,B2,B3] must have decremented freq to 0");
     }
@@ -876,19 +881,19 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
 
     prc::VersionedBlockCache tail_mc(gcfg);  // S_cap = 64 KiB, M_cap = 192 KiB
     for (int pass = 0; pass < 3; ++pass) {
-      (void)tail_mc.ReadRange(hot_origin, 8 * kBlock, 4096, false, false, nullptr).ValueOrDie();
-      (void)tail_mc.ReadRange(tail8_origin, 0, 8192, false, false, nullptr).ValueOrDie();
-      (void)tail_mc.ReadRange(hot_origin, 0, kBlock, false, false, nullptr).ValueOrDie();
-      (void)tail_mc.ReadRange(hot_origin, kBlock, kBlock, false, false, nullptr).ValueOrDie();
-      (void)tail_mc.ReadRange(hot_origin, 2 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+      (void)tail_mc.ReadRange(hot_origin, 8 * kBlock, 4096, false).ValueOrDie();
+      (void)tail_mc.ReadRange(tail8_origin, 0, 8192, false).ValueOrDie();
+      (void)tail_mc.ReadRange(hot_origin, 0, kBlock, false).ValueOrDie();
+      (void)tail_mc.ReadRange(hot_origin, kBlock, kBlock, false).ValueOrDie();
+      (void)tail_mc.ReadRange(hot_origin, 2 * kBlock, kBlock, false).ValueOrDie();
     }
     RequireTrue(tail_mc.SnapshotStats().small_blocks == 5 &&
                     tail_mc.SnapshotStats().used_bytes == (4096 + 8192 + 3 * kBlock) &&
-                    tail_mc.DebugQueueOrderForTesting("small") ==
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(tail_mc, "small") ==
                         std::vector<prc::BlockKey>{kTail4, kTail8, kH0, kH1, kH2},
                 "All 5 items (204 KiB) must start in Small in exact FIFO order");
     for (const auto& sk : {kTail4, kTail8, kH0, kH1, kH2}) {
-      RequireTrue(tail_mc.DebugInspectBlockForTesting(sk, &in_s, &in_m, &in_gh, &fq) &&
+      RequireTrue(prc::BlockCacheTestAccess::DebugInspectBlockForTesting(tail_mc, sk, &in_s, &in_m, &in_gh, &fq) &&
                       in_s && fq == 2,
                   "All 5 Small items must have freq=2 before promotion trigger");
     }
@@ -897,18 +902,18 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
     auto tail56_origin =
         std::make_shared<prc::MemoryOriginHandle>("ns4", "tail56", "v1", tail56_data);
     const prc::BlockKey kTail56{"ns4", "tail56", "v1", 0};
-    (void)tail_mc.ReadRange(tail56_origin, 0, 56 * 1024, false, false, nullptr).ValueOrDie();
+    (void)tail_mc.ReadRange(tail56_origin, 0, 56 * 1024, false).ValueOrDie();
     const auto post_tail = tail_mc.SnapshotStats();
     RequireTrue(post_tail.promotions_to_main == 5 && post_tail.evictions == 2 &&
                     post_tail.main_bytes == 3 * kBlock &&
                     !tail_mc.ContainsBlock(kTail4) && !tail_mc.ContainsBlock(kTail8) &&
-                    tail_mc.DebugQueueOrderForTesting("main") ==
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(tail_mc, "main") ==
                         std::vector<prc::BlockKey>{kH0, kH1, kH2} &&
-                    tail_mc.DebugQueueOrderForTesting("small") ==
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(tail_mc, "small") ==
                         std::vector<prc::BlockKey>{kTail56},
                 "EvictSOneLocked while-loop must evict both short tails [kTail4,kTail8] and keep [kH0,kH1,kH2] in Main");
     for (const auto& mk : {kH0, kH1, kH2}) {
-      RequireTrue(tail_mc.DebugInspectBlockForTesting(mk, &in_s, &in_m, &in_gh, &fq) &&
+      RequireTrue(prc::BlockCacheTestAccess::DebugInspectBlockForTesting(tail_mc, mk, &in_s, &in_m, &in_gh, &fq) &&
                       in_m && fq == 0,
                   "Promoted Main blocks [kH0,kH1,kH2] must have freq reset to 0");
     }
@@ -926,29 +931,29 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
     prc::VersionedBlockCache long_gc(gcfg);  // max=4B, S_cap=1B, M_cap=3B, Ghost_cap=3
     // Read blocks 0..7: Small holds [4,5,6,7], Ghost overflows [0,1,2,3] -> trims 0, keeps [1,2,3].
     for (int b = 0; b < 8; ++b) {
-      (void)long_gc.ReadRange(long_origin, b * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+      (void)long_gc.ReadRange(long_origin, b * kBlock, kBlock, false).ValueOrDie();
     }
-    RequireTrue(!long_gc.DebugInspectBlockForTesting(long_key(0), nullptr, nullptr, nullptr, nullptr) &&
-                    long_gc.DebugQueueOrderForTesting("small") ==
+    RequireTrue(!prc::BlockCacheTestAccess::DebugInspectBlockForTesting(long_gc, long_key(0), nullptr, nullptr, nullptr, nullptr) &&
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(long_gc, "small") ==
                         std::vector<prc::BlockKey>{long_key(4), long_key(5), long_key(6), long_key(7)} &&
-                    long_gc.DebugQueueOrderForTesting("ghost") ==
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(long_gc, "ghost") ==
                         std::vector<prc::BlockKey>{long_key(1), long_key(2), long_key(3)},
                 "Long-key Ghost overflow must trim block 0 and retain [1,2,3] in Ghost");
 
     // Re-read block 2 while confirmed in Ghost -> must promote to Main and demote block 4 to Ghost!
-    RequireTrue(long_gc.DebugInspectBlockForTesting(long_key(2), &in_s, &in_m, &in_gh, &fq) &&
+    RequireTrue(prc::BlockCacheTestAccess::DebugInspectBlockForTesting(long_gc, long_key(2), &in_s, &in_m, &in_gh, &fq) &&
                     in_gh && !in_s && !in_m,
                 "Long-key block 2 must sit in Ghost before re-read");
     auto gr2 =
-        long_gc.ReadRange(long_origin, 2 * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+        long_gc.ReadRange(long_origin, 2 * kBlock, kBlock, false).ValueOrDie();
     VerifySliceMatchesOracle(*gr2, *scan_data, 2 * kBlock, kBlock, "T4_long_ghost_rehit_2");
-    RequireTrue(long_gc.DebugInspectBlockForTesting(long_key(2), &in_s, &in_m, &in_gh, &fq) &&
+    RequireTrue(prc::BlockCacheTestAccess::DebugInspectBlockForTesting(long_gc, long_key(2), &in_s, &in_m, &in_gh, &fq) &&
                     in_m && !in_gh && fq == 0 &&
-                    long_gc.DebugQueueOrderForTesting("main") ==
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(long_gc, "main") ==
                         std::vector<prc::BlockKey>{long_key(2)} &&
-                    long_gc.DebugQueueOrderForTesting("small") ==
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(long_gc, "small") ==
                         std::vector<prc::BlockKey>{long_key(5), long_key(6), long_key(7)} &&
-                    long_gc.DebugQueueOrderForTesting("ghost") ==
+                    prc::BlockCacheTestAccess::DebugQueueOrderForTesting(long_gc, "ghost") ==
                         std::vector<prc::BlockKey>{long_key(1), long_key(3), long_key(4)} &&
                     long_gc.SnapshotStats().main_bytes == kBlock &&
                     long_gc.SnapshotStats().small_bytes == 3 * kBlock &&
@@ -957,18 +962,18 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
 
     // Re-read blocks 1 and 3 from Ghost -> Main fills to [2,1,3] (3*kBlock), Small=[7], Ghost=[4,5,6].
     for (int gb : {1, 3}) {
-      RequireTrue(long_gc.DebugInspectBlockForTesting(long_key(gb), &in_s, &in_m, &in_gh, &fq) &&
+      RequireTrue(prc::BlockCacheTestAccess::DebugInspectBlockForTesting(long_gc, long_key(gb), &in_s, &in_m, &in_gh, &fq) &&
                       in_gh && !in_s && !in_m,
                   "Long-key target block must sit in Ghost before re-read");
       auto gr =
-          long_gc.ReadRange(long_origin, gb * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+          long_gc.ReadRange(long_origin, gb * kBlock, kBlock, false).ValueOrDie();
       VerifySliceMatchesOracle(*gr, *scan_data, gb * kBlock, kBlock, "T4_long_ghost_rehit");
     }
-    RequireTrue(long_gc.DebugQueueOrderForTesting("main") ==
+    RequireTrue(prc::BlockCacheTestAccess::DebugQueueOrderForTesting(long_gc, "main") ==
                     std::vector<prc::BlockKey>{long_key(2), long_key(1), long_key(3)} &&
-                long_gc.DebugQueueOrderForTesting("small") ==
+                prc::BlockCacheTestAccess::DebugQueueOrderForTesting(long_gc, "small") ==
                     std::vector<prc::BlockKey>{long_key(7)} &&
-                long_gc.DebugQueueOrderForTesting("ghost") ==
+                prc::BlockCacheTestAccess::DebugQueueOrderForTesting(long_gc, "ghost") ==
                     std::vector<prc::BlockKey>{long_key(4), long_key(5), long_key(6)} &&
                 long_gc.SnapshotStats().main_bytes == 3 * kBlock &&
                 long_gc.SnapshotStats().small_bytes == kBlock &&
@@ -979,8 +984,8 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
     // while another thread demotes block 0 from Small -> Ghost (and trims it out of Ghost),
     // followed by 8-thread concurrent S3-FIFO Small->Ghost->Main churn.
     prc::VersionedBlockCache det_s3(gcfg);
-    (void)det_s3.ReadRange(long_origin, 0, kBlock, false, false, nullptr).ValueOrDie();
-    RequireTrue(det_s3.DebugInspectBlockForTesting(long_key(0), &in_s, &in_m, &in_gh, &fq) &&
+    (void)det_s3.ReadRange(long_origin, 0, kBlock, false).ValueOrDie();
+    RequireTrue(prc::BlockCacheTestAccess::DebugInspectBlockForTesting(det_s3, long_key(0), &in_s, &in_m, &in_gh, &fq) &&
                     in_s && fq == 0,
                 "Block 0 must start in Small with freq=0");
 
@@ -1002,24 +1007,25 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
     std::shared_ptr<arrow::Buffer> det_reader_out;
     std::thread t_det_reader([&]() {
       // Step 1 hits block 0 (freq 0 -> 1, still < 2!) and claims block 1; Step 2 pauses on block 1.
-      det_reader_out =
-          det_s3.ReadRange(long_origin, 0, 2 * kBlock, false, false, &det_reader_stats).ValueOrDie();
+      det_reader_out = prc::BlockCacheTestAccess::ReadRangeWithStats(
+                           det_s3, long_origin, 0, 2 * kBlock, false, false, &det_reader_stats)
+                           .ValueOrDie();
     });
     reader_holding_hitslot.wait();
 
     // Stream blocks 2, 3, 4, 5: block 5 forces Small -> Ghost demotion of block 0 (freq=1 < 2)!
     for (int b = 2; b <= 5; ++b) {
-      (void)det_s3.ReadRange(long_origin, b * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+      (void)det_s3.ReadRange(long_origin, b * kBlock, kBlock, false).ValueOrDie();
     }
-    RequireTrue(det_s3.DebugInspectBlockForTesting(long_key(0), &in_s, &in_m, &in_gh, &fq) &&
+    RequireTrue(prc::BlockCacheTestAccess::DebugInspectBlockForTesting(det_s3, long_key(0), &in_s, &in_m, &in_gh, &fq) &&
                     in_gh && !in_s && !in_m,
                 "Block 0 must be demoted into Ghost while T_reader still holds its HitSlot");
 
     // Stream blocks 6, 7, 8 so block 0 is also trimmed out of Ghost while T_reader still holds HitSlot!
     for (int b = 6; b <= 8; ++b) {
-      (void)det_s3.ReadRange(long_origin, b * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+      (void)det_s3.ReadRange(long_origin, b * kBlock, kBlock, false).ValueOrDie();
     }
-    RequireTrue(!det_s3.DebugInspectBlockForTesting(long_key(0), nullptr, nullptr, nullptr, nullptr),
+    RequireTrue(!prc::BlockCacheTestAccess::DebugInspectBlockForTesting(det_s3, long_key(0), nullptr, nullptr, nullptr, nullptr),
                 "Block 0 must be trimmed from Ghost while T_reader still holds its HitSlot");
 
     release_reader_step4.count_down();
@@ -1046,7 +1052,9 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
           const int64_t b = (iter % 2 == 0) ? ((iter + t) % 3) : (3 + ((iter * 5 + t * 3) % 18));
           const int64_t off = b * kBlock + (iter % 7) * 512;
           const int64_t len = 2 * kBlock - (iter % 5) * 256;
-          auto out = race_s3.ReadRange(long_origin, off, len, false, false, &qs).ValueOrDie();
+          auto out = prc::BlockCacheTestAccess::ReadRangeWithStats(
+                         race_s3, long_origin, off, len, false, false, &qs)
+                         .ValueOrDie();
           VerifySliceMatchesOracle(*out, *scan_data, off, len, "T4_concurrent_s3_churn");
         }
         total_churn_hits.fetch_add(qs.Snapshot().cache_resident_hits, std::memory_order_acq_rel);
@@ -1069,14 +1077,14 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
 
   for (auto* c : {lru_cache.get(), s3_cache.get()}) {
     for (int pass = 0; pass < 3; ++pass) {
-      auto r = c->ReadRange(hot_origin, 0, hot_data->size(), false, false, nullptr).ValueOrDie();
+      auto r = c->ReadRange(hot_origin, 0, hot_data->size(), false).ValueOrDie();
       VerifySliceMatchesOracle(*r, *hot_data, 0, hot_data->size(), "T4_hot_warm");
     }
     RequireTrue(c->SnapshotStats().used_bytes == hot_data->size(),
                 "Exact tail-block byte accounting mismatch");
 
     for (int b = 0; b < kScanBlocks; ++b) {
-      auto r = c->ReadRange(scan_origin, b * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+      auto r = c->ReadRange(scan_origin, b * kBlock, kBlock, false).ValueOrDie();
       VerifySliceMatchesOracle(*r, *scan_data, b * kBlock, kBlock, "T4_scan");
       const auto snap = c->SnapshotStats();
       RequireTrue(snap.used_bytes <= 10 * kBlock, "Cache exceeded max_bytes!");
@@ -1097,7 +1105,7 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
   {
     prc::VersionedBlockCache zero_cap_cache(
         prc::BlockCacheConfig{kBlock, 0, prc::EvictionPolicy::kS3Fifo, false});
-    (void)zero_cap_cache.ReadRange(hot_origin, 0, kBlock, false, false, nullptr).ValueOrDie();
+    (void)zero_cap_cache.ReadRange(hot_origin, 0, kBlock, false).ValueOrDie();
     RequireTrue(zero_cap_cache.SnapshotStats().expected_crc_entries == 0,
                 "Disabled cache (max_bytes=0) must skip expected_crc_map_ registration");
   }
@@ -1113,20 +1121,23 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
   auto c_on = std::make_shared<prc::VersionedBlockCache>(coal_on);
   auto c_tight = std::make_shared<prc::VersionedBlockCache>(coal_tight_budget);
 
-  (void)c_off->ReadRange(scan_origin, kBlock, kBlock, false, false, nullptr).ValueOrDie();
-  (void)c_on->ReadRange(scan_origin, kBlock, kBlock, false, false, nullptr).ValueOrDie();
-  (void)c_tight->ReadRange(scan_origin, kBlock, kBlock, false, false, nullptr).ValueOrDie();
+  (void)c_off->ReadRange(scan_origin, kBlock, kBlock, false).ValueOrDie();
+  (void)c_on->ReadRange(scan_origin, kBlock, kBlock, false).ValueOrDie();
+  (void)c_tight->ReadRange(scan_origin, kBlock, kBlock, false).ValueOrDie();
 
   prc::QueryStatsTracker st_off;
-  auto b_off = c_off->ReadRange(scan_origin, 0, 3 * kBlock, false, false, &st_off).ValueOrDie();
+  auto b_off = prc::BlockCacheTestAccess::ReadRangeWithStats(
+                   *c_off, scan_origin, 0, 3 * kBlock, false, false, &st_off)
+                   .ValueOrDie();
   VerifySliceMatchesOracle(*b_off, *scan_data, 0, 3 * kBlock, "T4_coal_off");
   RequireTrue(st_off.Snapshot().remote_total_gets == 2 &&
                   st_off.Snapshot().coalesced_hole_bytes == 0,
               "Coalesce OFF must issue 2 GETs with 0 hole bytes");
 
   prc::QueryStatsTracker st_tight;
-  auto b_tight =
-      c_tight->ReadRange(scan_origin, 0, 3 * kBlock, false, false, &st_tight).ValueOrDie();
+  auto b_tight = prc::BlockCacheTestAccess::ReadRangeWithStats(
+                     *c_tight, scan_origin, 0, 3 * kBlock, false, false, &st_tight)
+                     .ValueOrDie();
   VerifySliceMatchesOracle(*b_tight, *scan_data, 0, 3 * kBlock, "T4_coal_tight");
   RequireTrue(st_tight.Snapshot().remote_total_gets == 2 &&
                   st_tight.Snapshot().coalesced_hole_bytes == 0,
@@ -1136,18 +1147,20 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
   // After c_on pins gap block #1, stream 6 cold blocks from another object into the 4-block LRU!
   // Pinned block #1 MUST remain resident during the coalesced fetch (never evicted & re-claimed).
   std::atomic<bool> trigger_pressure_once{true};
-  c_on->SetAfterSpanPinHookForTesting([&]() {
+  prc::BlockCacheTestAccess::SetAfterSpanPinHookForTesting(*c_on, [&]() {
     if (trigger_pressure_once.exchange(false, std::memory_order_acq_rel)) {
       for (int eb = 0; eb < 6; ++eb) {
-        (void)c_on->ReadRange(hot_origin, eb * kBlock, kBlock, false, false, nullptr).ValueOrDie();
+        (void)c_on->ReadRange(hot_origin, eb * kBlock, kBlock, false).ValueOrDie();
       }
       RequireTrue(c_on->ContainsBlock({"ns4", "scan", "v1", kBlock}),
                   "Pinned gap block #1 must NOT be evicted during coalesced ReadAt!");
     }
   });
   prc::QueryStatsTracker st_on;
-  auto b_on = c_on->ReadRange(scan_origin, 0, 3 * kBlock, false, false, &st_on).ValueOrDie();
-  c_on->SetAfterSpanPinHookForTesting(nullptr);
+  auto b_on = prc::BlockCacheTestAccess::ReadRangeWithStats(
+                  *c_on, scan_origin, 0, 3 * kBlock, false, false, &st_on)
+                  .ValueOrDie();
+  prc::BlockCacheTestAccess::SetAfterSpanPinHookForTesting(*c_on, nullptr);
   VerifySliceMatchesOracle(*b_on, *scan_data, 0, 3 * kBlock, "T4_coal_on_pinned");
   RequireTrue(st_on.Snapshot().remote_total_gets == 1 &&
                   st_on.Snapshot().coalesced_hole_bytes == kBlock &&
@@ -1172,15 +1185,16 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
   });
 
   std::thread t_mid([&]() {
-    auto r = c_foreign->ReadRange(scan_origin, kBlock, kBlock, false, false, nullptr).ValueOrDie();
+    auto r = c_foreign->ReadRange(scan_origin, kBlock, kBlock, false).ValueOrDie();
     VerifySliceMatchesOracle(*r, *scan_data, kBlock, kBlock, "T4_foreign_mid");
   });
   mid_entered.wait();
 
   prc::QueryStatsTracker st_foreign;
   std::thread t_span([&]() {
-    auto r =
-        c_foreign->ReadRange(scan_origin, 0, 3 * kBlock, false, false, &st_foreign).ValueOrDie();
+    auto r = prc::BlockCacheTestAccess::ReadRangeWithStats(
+                 *c_foreign, scan_origin, 0, 3 * kBlock, false, false, &st_foreign)
+                 .ValueOrDie();
     VerifySliceMatchesOracle(*r, *scan_data, 0, 3 * kBlock, "T4_foreign_span");
   });
   WaitUntilActiveWaiters(*c_foreign, 1);
@@ -1199,26 +1213,4 @@ void Test4_S3FifoScanResistanceAndCoalescingSwitch() {
             << "and pinned/foreign-inflight hole-coalescing boundaries passed.\n";
 }
 
-}  // namespace
-
-int main() {
-  std::cout << std::unitbuf;
-  std::cerr << std::unitbuf;
-  try {
-    std::cout << "=== Running M2 Versioned Block Cache Fault-Injection & Invariant Tests ===\n";
-    std::cout << "[INFO] cpu_sse42=" << (prc::HasHardwareSse42() ? "true" : "false") << "\n";
-    std::cout << "[RUN] Test1...\n";
-    Test1_OverlappingSingleflightAndErrorRecovery();
-    std::cout << "[RUN] Test2...\n";
-    Test2_MidQueryObjectVersionSwapIsolation();
-    std::cout << "[RUN] Test3...\n";
-    Test3_SingleByteFlipCrc32cDetectionAndVersionPinnedRepair();
-    std::cout << "[RUN] Test4...\n";
-    Test4_S3FifoScanResistanceAndCoalescingSwitch();
-    std::cout << "ALL M2 UNIT & FAULT-INJECTION TESTS PASSED.\n";
-    return 0;
-  } catch (const std::exception& ex) {
-    std::cerr << "[FAIL] " << ex.what() << "\n";
-    return 1;
-  }
-}
+}  // namespace prc::test

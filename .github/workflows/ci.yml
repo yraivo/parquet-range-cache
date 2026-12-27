@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-sanitizers:
+    name: Linux Clang (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [asan-ubsan, tsan]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm ninja-build
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pinned pyarrow 26.0.1 wheel
+        id: cache-wheel
+        uses: actions/cache@v4
+        with:
+          path: /tmp/wheelhouse
+          key: pyarrow-26.0.1-cp311-linux-x86_64
+
+      - name: Download and unpack pinned pyarrow 26.0.1 wheel
+        run: |
+          mkdir -p /tmp/wheelhouse /tmp/pyarrow-wheel
+          if ! ls /tmp/wheelhouse/pyarrow-26.0.1-*.whl >/dev/null 2>&1; then
+            python3 -m pip download --no-deps --only-binary=:all: "pyarrow==26.0.1" -d /tmp/wheelhouse
+          fi
+          python3 -m zipfile -e /tmp/wheelhouse/pyarrow-26.0.1-*.whl /tmp/pyarrow-wheel
+
+      - name: Build and run CTest (${{ matrix.mode }})
+        env:
+          PRC_M4_JOBS: "4"
+        run: bash scripts/run_m4_linux.sh "${{ matrix.mode }}" /tmp/pyarrow-wheel

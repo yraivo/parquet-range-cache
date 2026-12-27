@@ -1,5 +1,7 @@
 # `parquet-range-cache`：面向对象存储的 Parquet 跨查询版本块缓存（C++20）
 
+[![CI](https://github.com/yraivo/parquet-range-cache/actions/workflows/ci.yml/badge.svg)](https://github.com/yraivo/parquet-range-cache/actions/workflows/ci.yml)
+
 基于 Apache Arrow C++ 实现的**进程内、跨 Reader 共享的对象版本块缓存**，针对对象存储（如 S3 / GCS）高首字节延迟（TTFB）场景下**“高频窄列点查与一次性全表冷扫描并存”**的读路径痛点，系统评估单查询预读、跨查询块复用、抗扫描淘汰策略（S3-FIFO vs LRU）与缺块跨洞合并的真实盈亏边界。
 
 ---

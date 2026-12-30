@@ -53,3 +53,22 @@ jobs:
         env:
           PRC_M4_JOBS: "4"
         run: bash scripts/run_m4_linux.sh "${{ matrix.mode }}" /tmp/pyarrow-wheel
+
+      - name: Build and run minimal_consumer example (${{ matrix.mode }})
+        env:
+          ARROW_DEFAULT_MEMORY_POOL: system
+        run: |
+          if [[ "${{ matrix.mode }}" == "asan-ubsan" ]]; then
+            san="address,undefined"
+            export ASAN_OPTIONS=detect_leaks=1:halt_on_error=1
+            export UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+          else
+            san="thread"
+            export TSAN_OPTIONS=halt_on_error=1
+          fi
+          cmake -S examples/minimal_consumer -B "build/example-${{ matrix.mode }}" -G Ninja \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DPYARROW_UNPACK_DIR=/tmp/pyarrow-wheel \
+            "-DCMAKE_CXX_FLAGS=-fsanitize=${san} -fno-omit-frame-pointer -g -O1 -Wall -Wextra"
+          cmake --build "build/example-${{ matrix.mode }}" --parallel 4
+          "./build/example-${{ matrix.mode }}/minimal_consumer"
